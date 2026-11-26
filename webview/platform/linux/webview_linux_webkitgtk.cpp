@@ -39,9 +39,6 @@
 #include <cstdint>
 #include <cstring>
 #include <vector>
-#ifdef DESKTOP_APP_WEBVIEW_WAYLAND_COMPOSITOR
-#include <QtQuickWidgets/QQuickWidget>
-#endif // DESKTOP_APP_WEBVIEW_WAYLAND_COMPOSITOR
 
 #if __has_include(<giounix/giounix.hpp>)
 #include <giounix/giounix.hpp>
@@ -608,7 +605,6 @@ private:
 	Gio::Subprocess _serviceProcess;
 
 	Platform _platform = Platform::Any;
-	bool _gpu = false;
 	::base::unique_qptr<QWidget> _widget;
 	::base::unique_qptr<QObject> _x11FocusReturnFilter;
 	::base::unique_qptr<Compositor> _compositor;
@@ -665,18 +661,13 @@ Instance::Instance(bool remoting, WindowMode mode)
 	}
 	_platform = ::Platform::IsX11()
 		? Platform::X11
-#ifdef DESKTOP_APP_WEBVIEW_WAYLAND_COMPOSITOR
+#ifdef QT_WAYLANDCOMPOSITOR_LIB
 		: (_mode == WindowMode::Embedded
 			? Platform::Wayland
 			: Platform::Any);
-#else // DESKTOP_APP_WEBVIEW_WAYLAND_COMPOSITOR
+#else // QT_WAYLANDCOMPOSITOR_LIB
 		: Platform::Any;
-#endif // !DESKTOP_APP_WEBVIEW_WAYLAND_COMPOSITOR
-	const auto glBackend = Ui::GL::ChooseBackendDefault(
-		Ui::GL::CheckCapabilities());
-	const auto rhiOpenGL = (glBackend == Ui::GL::Backend::QRhi)
-		&& !Ui::GL::WidgetsRhiVulkan();
-	_gpu = (glBackend == Ui::GL::Backend::OpenGL) || rhiOpenGL;
+#endif // !QT_WAYLANDCOMPOSITOR_LIB
 	startProcess();
 }
 
@@ -724,30 +715,21 @@ bool Instance::create(Config config) {
 			return false;
 		}
 
-#ifdef DESKTOP_APP_WEBVIEW_WAYLAND_COMPOSITOR
+#ifdef QT_WAYLANDCOMPOSITOR_LIB
 		if (_compositor) {
-			auto widget = qobject_cast<QQuickWidget*>(_widget);
-			if (!widget) {
-				[[maybe_unused]] static const auto Inited = [&] {
-					QQuickWindow::setGraphicsApi(_gpu
-						? QSGRendererInterface::OpenGL
-						: QSGRendererInterface::Software);
-					return true;
-				}();
-				_widget = ::base::make_unique_q<QQuickWidget>(config.parent);
-				widget = static_cast<QQuickWidget*>(_widget.get());
-				_compositor->setWidget(widget);
+			if (!_widget) {
+				_widget.reset(_compositor->createWidget(config.parent));
 			}
-			widget->setClearColor(config.opaqueBg);
+			_compositor->setBackground(config.opaqueBg);
 		}
-#else // DESKTOP_APP_WEBVIEW_WAYLAND_COMPOSITOR
+#else // QT_WAYLANDCOMPOSITOR_LIB
 		if (_compositor) {
 			_platform = Platform::Any;
 			stopProcess();
 			startProcess();
 			return create(std::move(config));
 		}
-#endif // !DESKTOP_APP_WEBVIEW_WAYLAND_COMPOSITOR
+#endif // !QT_WAYLANDCOMPOSITOR_LIB
 	}
 
 	_restrictedOrigin = std::move(config.restrictedOrigin);
@@ -2497,11 +2479,11 @@ auto Instance::navigationHistoryState()
 
 void Instance::setOpaqueBg(QColor opaqueBg) {
 	if (_remoting) {
-#ifdef DESKTOP_APP_WEBVIEW_WAYLAND_COMPOSITOR
-		if (const auto widget = qobject_cast<QQuickWidget*>(_widget.get())) {
-			widget->setClearColor(opaqueBg);
+#ifdef QT_WAYLANDCOMPOSITOR_LIB
+		if (_compositor) {
+			_compositor->setBackground(opaqueBg);
 		}
-#endif // DESKTOP_APP_WEBVIEW_WAYLAND_COMPOSITOR
+#endif // QT_WAYLANDCOMPOSITOR_LIB
 
 		if (!_helper) {
 			return;
@@ -2671,10 +2653,14 @@ void Instance::startProcess() {
 	Gio::File::new_for_path(socketPath).delete_();
 
 	if (_platform == Platform::Wayland && _mode == WindowMode::Embedded) {
+		const auto glBackend = Ui::GL::ChooseBackendDefault(
+			Ui::GL::CheckCapabilities());
+		const auto rhiOpenGL = (glBackend == Ui::GL::Backend::QRhi)
+			&& !Ui::GL::WidgetsRhiVulkan();
 		_compositor.emplace(
 			QByteArray::fromStdString(
 				GLib::path_get_basename(socketPath + "-wayland")),
-			_gpu);
+			(glBackend == Ui::GL::Backend::OpenGL) || rhiOpenGL);
 	}
 
 	auto authObserver = Gio::DBusAuthObserver::new_();
