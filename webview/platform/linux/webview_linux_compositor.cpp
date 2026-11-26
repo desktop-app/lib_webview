@@ -6,317 +6,1845 @@
 //
 #include "webview/platform/linux/webview_linux_compositor.h"
 
-#ifdef DESKTOP_APP_WEBVIEW_WAYLAND_COMPOSITOR
-#include "base/flat_map.h"
-#include "base/unique_qptr.h"
-#include "base/qt_signal_producer.h"
 #include "base/event_filter.h"
+#include "base/flat_map.h"
+#include "base/flat_set.h"
+#include "base/qt_signal_producer.h"
+#include "base/unique_qptr.h"
+#include "base/weak_ptr.h"
+#include "ui/gl/gl_image.h"
+#include "ui/gl/gl_surface.h"
+#include "ui/platform/ui_platform_utility.h"
+#include "ui/painter.h"
+#include "ui/rp_widget.h"
+#include "ui/ui_frame_requester.h"
 
-#include <QtQuickWidgets/QQuickWidget>
+#include <QtGui/QCursor>
+#include <QtGui/QGuiApplication>
+#include <QtGui/QOpenGLContext>
+#include <QtGui/QScreen>
+#include <QtOpenGL/QOpenGLTexture>
+#include <QtOpenGL/QOpenGLTextureBlitter>
+#include <QtOpenGLWidgets/QOpenGLWidget>
+#include <QtWaylandCompositor/QWaylandDrag>
+#include <QtWaylandCompositor/QWaylandKeyboard>
+#include <QtWaylandCompositor/QWaylandOutput>
+#include <QtWaylandCompositor/QWaylandPointer>
+#include <QtWaylandCompositor/QWaylandSeat>
+#include <QtWaylandCompositor/QWaylandView>
+#include <QtWaylandCompositor/QWaylandViewporter>
 #include <QtWaylandCompositor/QWaylandXdgSurface>
 #include <QtWaylandCompositor/QWaylandXdgOutputV1>
-#include <QtWaylandCompositor/QWaylandQuickOutput>
-#include <QtWaylandCompositor/QWaylandQuickShellSurfaceItem>
 
 #include <wayland-server-core.h>
 
+#include <cmath>
+#include <ranges>
+
 namespace Webview {
+namespace {
 
-struct Compositor::Private {
-	Private(Compositor *parent)
-	: shell(parent)
-	, xdgOutput(parent) {
-	}
+struct SurfaceGeometry {
+	QRect window;
+	QSize surface;
 
-	QPointer<QQuickWidget> widget;
-	QWaylandXdgShell shell;
-	QWaylandXdgOutputManagerV1 xdgOutput;
-	base::unique_qptr<Output> output;
+	friend inline bool operator==(
+		const SurfaceGeometry &,
+		const SurfaceGeometry &) = default;
+};
+
+// Subsurfaces may be created before their parent gets a role
+struct SurfaceSeed {
+	std::vector<QPointer<QWaylandSurface>> children;
+	QPoint position;
 	rpl::lifetime lifetime;
 };
 
-class Compositor::Chrome : public QWaylandQuickShellSurfaceItem {
-public:
-	Chrome(
-		Output *output,
-		QQuickWindow *window,
-		QWaylandXdgSurface *xdgSurface,
-		bool windowFollowsSize);
+using SurfaceSeeds = base::flat_map<
+	QWaylandSurface*,
+	std::unique_ptr<SurfaceSeed>>;
 
-	rpl::producer<> surfaceCompleted() const {
-		return _completed.value()
-			| rpl::filter(rpl::mappers::_1)
-			| rpl::to_empty;
+[[nodiscard]] const SurfaceSeed *FindSeed(
+		const SurfaceSeeds *seeds,
+		not_null<QWaylandSurface*> surface) {
+	if (!seeds) {
+		return nullptr;
 	}
+	const auto i = seeds->find(surface.get());
+	return (i != seeds->end()) ? i->second.get() : nullptr;
+}
+
+[[nodiscard]] QRect WindowGeometry(not_null<QWaylandXdgSurface*> xdgSurface) {
+	const auto geometry = xdgSurface->windowGeometry();
+	return geometry.isValid()
+		? geometry
+		: QRect(QPoint(), xdgSurface->surface()->destinationSize());
+}
+
+#ifndef DESKTOP_APP_DISABLE_PRIVATE_QT_API
+[[nodiscard]] uint ConstraintAdjustment(not_null<QWaylandXdgPopup*> popup) {
+	const auto bits = [](Qt::Orientations value, uint x, uint y) {
+		return (value.testFlag(Qt::Horizontal) ? x : 0u)
+			| (value.testFlag(Qt::Vertical) ? y : 0u);
+	};
+	return bits(popup->slideConstraints(), 1, 2)
+		| bits(popup->flipConstraints(), 4, 8)
+		| bits(popup->resizeConstraints(), 16, 32);
+}
+#endif // !DESKTOP_APP_DISABLE_PRIVATE_QT_API
+
+[[nodiscard]] QRectF SourceRect(not_null<QWaylandSurface*> surface) {
+	const auto source = surface->sourceGeometry();
+	const auto scale = surface->bufferScale();
+	return QRectF(source.topLeft() * scale, source.size() * scale);
+}
+
+[[nodiscard]] QMatrix3x3 SourceTransform(
+		const QWaylandBufferRef &buffer,
+		const QRectF &source) {
+	const auto size = buffer.size();
+	// QOpenGLTextureBlitter measures the source rectangle from the bottom.
+	return QOpenGLTextureBlitter::sourceTransform(
+		QRectF(
+			source.x(),
+			size.height() - source.y() - source.height(),
+			source.width(),
+			source.height()),
+		size,
+		((buffer.origin() == QWaylandSurface::OriginTopLeft)
+			? QOpenGLTextureBlitter::OriginTopLeft
+			: QOpenGLTextureBlitter::OriginBottomLeft));
+}
+
+[[nodiscard]] QImage NormalizeAlpha(QImage image) {
+	if (image.format() != QImage::Format_ARGB32_Premultiplied) {
+		// Converting RGBX8888 to ARGB32 keeps its undefined X byte as alpha
+		const auto opaque = (image.format() == QImage::Format_RGBX8888);
+		image = std::move(image).convertToFormat(opaque
+			? QImage::Format_RGB32
+			: QImage::Format_ARGB32_Premultiplied);
+	}
+	return image;
+}
+
+[[nodiscard]] QImage ImagePart(const QImage &image, QRect rect) {
+	return QImage(
+		image.constScanLine(rect.y()) + rect.x() * image.depth() / 8,
+		rect.width(),
+		rect.height(),
+		image.bytesPerLine(),
+		image.format());
+}
+
+[[nodiscard]] int OutputScale(qreal ratio) {
+	return std::max(int(ratio), 1);
+}
+
+[[nodiscard]] qreal UnitScale(qreal ratio) {
+	return OutputScale(ratio) / ratio;
+}
+
+template <typename Value, typename Signal>
+[[nodiscard]] rpl::producer<Value> ScreenValue(
+		rpl::producer<not_null<QScreen*>> screen,
+		Value (QScreen::*getter)() const,
+		Signal signal) {
+	return std::move(screen) | rpl::map([=](not_null<QScreen*> screen) {
+		return rpl::single(rpl::empty) | rpl::then(
+			base::qt_signal_producer(screen.get(), signal) | rpl::to_empty
+		) | rpl::map([=] {
+			return (screen.get()->*getter)();
+		});
+	}) | rpl::flatten_latest() | rpl::distinct_until_changed();
+}
+
+[[nodiscard]] rpl::producer<qreal> RatioValue(
+		not_null<Ui::RpWidgetWrap*> widget) {
+	return rpl::merge(
+		widget->dprValue() | rpl::to_empty,
+		widget->events() | rpl::filter([](not_null<QEvent*> e) {
+			return (e->type() == QEvent::Show);
+		}) | rpl::to_empty
+	) | rpl::map([=] {
+		return widget->rpWidget()->devicePixelRatio();
+	});
+}
+
+void Upload(
+		QOpenGLFunctions &f,
+		const Ui::GL::Textures<1> &texture,
+		QImage image) {
+	image = NormalizeAlpha(std::move(image));
+	if (image.bytesPerLine() % 4) {
+		image = image.copy();
+	}
+	texture.bind(f, 0);
+	f.glPixelStorei(GL_UNPACK_ROW_LENGTH, image.bytesPerLine() / 4);
+	f.glTexImage2D(
+		GL_TEXTURE_2D,
+		0,
+		Ui::GL::kFormatRGBA,
+		image.width(),
+		image.height(),
+		0,
+		Ui::GL::kFormatRGBA,
+		GL_UNSIGNED_BYTE,
+		image.constBits());
+	f.glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+}
+
+class SurfaceNode final {
+public:
+	SurfaceNode(
+		not_null<QWaylandSurface*> surface,
+		QWaylandOutput *output,
+		Fn<void()> update,
+		Fn<void(not_null<SurfaceNode*>)> destroyed,
+		const SurfaceSeeds *seeds,
+		SurfaceNode *parent = nullptr);
+	~SurfaceNode();
+
+	[[nodiscard]] QWaylandSurface *surface() const;
+	[[nodiscard]] not_null<QWaylandView*> view();
+
+	void enumerate(
+		const Fn<void(not_null<SurfaceNode*>, QPoint)> &callback,
+		QPoint origin);
 
 private:
-	QQuickItem _moveItem;
-	rpl::variable<bool> _completed = false;
+	void updateOutput();
+	void addChild(not_null<QWaylandSurface*> surface);
+	void removeChild(not_null<SurfaceNode*> child);
+	void restack(
+		not_null<SurfaceNode*> child,
+		QWaylandSurface *sibling,
+		bool above);
+
+	const QPointer<QWaylandSurface> _surface;
+	const Fn<void()> _update;
+	const Fn<void(not_null<SurfaceNode*>)> _destroyed;
+	const SurfaceSeeds *_seeds = nullptr;
+	SurfaceNode * const _parent = nullptr;
+	const QPointer<QWaylandOutput> _output;
+	QWaylandView _view;
+	QPoint _position;
+	std::vector<std::unique_ptr<SurfaceNode>> _children;
+	std::vector<not_null<SurfaceNode*>> _stack;
 	rpl::lifetime _lifetime;
+
 };
 
-class Compositor::Output : public QWaylandQuickOutput {
-public:
-	Output(Compositor *compositor, QObject *parent = nullptr)
-	: _xdg(this, &compositor->_private->xdgOutput) {
-		const auto xdgSurface = qobject_cast<QWaylandXdgSurface*>(parent);
-		const auto window = qobject_cast<QQuickWindow*>(parent);
-		setParent(parent);
-		setCompositor(compositor);
-		setWindow(window ? window : &_ownedWindow.emplace());
-		setScaleFactor(this->window()->devicePixelRatio());
-		setSizeFollowsWindow(true);
-		this->window()->setProperty("output", QVariant::fromValue(this));
-#if QT_VERSION >= QT_VERSION_CHECK(6, 6, 0)
-		base::install_event_filter(this, this->window(), [=](
-				not_null<QEvent*> e) {
-			if (e->type() == QEvent::DevicePixelRatioChange) {
-				setScaleFactor(this->window()->devicePixelRatio());
+SurfaceNode::SurfaceNode(
+		not_null<QWaylandSurface*> surface,
+		QWaylandOutput *output,
+		Fn<void()> update,
+		Fn<void(not_null<SurfaceNode*>)> destroyed,
+		const SurfaceSeeds *seeds,
+		SurfaceNode *parent)
+: _surface(surface.get())
+, _update(std::move(update))
+, _destroyed(std::move(destroyed))
+, _seeds(seeds)
+, _parent(parent)
+, _output(output)
+, _stack({ this }) {
+	_view.setSurface(surface);
+	updateOutput();
+
+	base::qt_signal_producer(
+		surface.get(),
+		&QWaylandSurface::hasContentChanged
+	) | rpl::on_next([=] {
+		updateOutput();
+	}, _lifetime);
+
+	base::qt_signal_producer(
+		surface.get(),
+		&QWaylandSurface::redraw
+	) | rpl::on_next([=] {
+		_update();
+	}, _lifetime);
+
+	base::qt_signal_producer(
+		surface.get(),
+		&QWaylandSurface::childAdded
+	) | rpl::on_next([=](QWaylandSurface *child) {
+		addChild(child);
+	}, _lifetime);
+
+	if (const auto seed = FindSeed(_seeds, surface)) {
+		for (const auto &child : seed->children) {
+			if (const auto strong = child.data()) {
+				addChild(strong);
 			}
-			return base::EventFilterResult::Continue;
-		});
-#endif // Qt >= 6.6.0
-		rpl::single(rpl::empty) | rpl::then(
-			rpl::merge(
-				base::qt_signal_producer(
-					this,
-					&QWaylandOutput::geometryChanged
-				),
-				base::qt_signal_producer(
-					this,
-					&QWaylandOutput::scaleFactorChanged
-				)
-			)
-		) | rpl::map([=] {
-			return std::make_tuple(geometry(), scaleFactor());
-		}) | rpl::on_next([=](QRect geometry, int scaleFactor) {
-			_xdg.setLogicalPosition(geometry.topLeft() / scaleFactor);
-			_xdg.setLogicalSize(geometry.size() / scaleFactor);
-		}, _lifetime);
-		setXdgSurface(xdgSurface);
-	}
-
-	QQuickWindow *window() const {
-		return static_cast<QQuickWindow*>(QWaylandQuickOutput::window());
-	}
-
-	Chrome *chrome() const {
-		return _chrome;
-	}
-
-	void setXdgSurface(QWaylandXdgSurface *xdgSurface) {
-		if (xdgSurface) {
-			_chrome.emplace(this, window(), xdgSurface, bool(_ownedWindow));
-		} else {
-			_chrome.reset();
 		}
 	}
+}
+
+SurfaceNode::~SurfaceNode() {
+	_destroyed(this);
+}
+
+QWaylandSurface *SurfaceNode::surface() const {
+	return _surface.data();
+}
+
+not_null<QWaylandView*> SurfaceNode::view() {
+	return &_view;
+}
+
+void SurfaceNode::enumerate(
+		const Fn<void(not_null<SurfaceNode*>, QPoint)> &callback,
+		QPoint origin) {
+	const auto mapped = _surface && _surface->hasContent();
+	for (const auto &node : _stack) {
+		if (node != this) {
+			if (mapped) {
+				node->enumerate(callback, origin + node->_position);
+			}
+		} else if (_surface) {
+			callback(this, origin);
+		}
+	}
+}
+
+void SurfaceNode::updateOutput() {
+	const auto shown = _surface
+		&& _surface->hasContent()
+		&& (!_parent || _parent->_view.output());
+	const auto output = shown ? _output.data() : nullptr;
+	if (_view.output() == output) {
+		return;
+	}
+	_view.setOutput(output);
+	for (const auto &child : _children) {
+		child->updateOutput();
+	}
+}
+
+void SurfaceNode::addChild(not_null<QWaylandSurface*> surface) {
+	auto owned = std::make_unique<SurfaceNode>(
+		surface,
+		_output.data(),
+		_update,
+		_destroyed,
+		_seeds,
+		this);
+	const auto child = owned.get();
+	if (const auto seed = FindSeed(_seeds, surface)) {
+		child->_position = seed->position;
+	}
+	_children.push_back(std::move(owned));
+	_stack.push_back(child);
+
+	base::qt_signal_producer(
+		surface.get(),
+		&QWaylandSurface::subsurfacePositionChanged
+	) | rpl::on_next([=](const QPoint &position) {
+		child->_position = position;
+		_update();
+	}, child->_lifetime);
+
+	base::qt_signal_producer(
+		surface.get(),
+		&QWaylandSurface::subsurfacePlaceAbove
+	) | rpl::on_next([=](QWaylandSurface *sibling) {
+		restack(child, sibling, true);
+	}, child->_lifetime);
+
+	base::qt_signal_producer(
+		surface.get(),
+		&QWaylandSurface::subsurfacePlaceBelow
+	) | rpl::on_next([=](QWaylandSurface *sibling) {
+		restack(child, sibling, false);
+	}, child->_lifetime);
+
+	base::qt_signal_producer(
+		surface.get(),
+		&QWaylandSurface::parentChanged
+	) | rpl::on_next([=](QWaylandSurface *parent, QWaylandSurface *) {
+		if (parent != _surface) {
+			removeChild(child);
+		}
+	}, child->_lifetime);
+
+	base::qt_signal_producer(
+		surface.get(),
+		&QWaylandSurface::surfaceDestroyed
+	) | rpl::on_next([=] {
+		removeChild(child);
+	}, child->_lifetime);
+}
+
+void SurfaceNode::removeChild(not_null<SurfaceNode*> child) {
+	std::erase(_stack, child);
+	std::erase_if(_children, [&](const std::unique_ptr<SurfaceNode> &node) {
+		return node.get() == child;
+	});
+	_update();
+}
+
+void SurfaceNode::restack(
+		not_null<SurfaceNode*> child,
+		QWaylandSurface *sibling,
+		bool above) {
+	const auto known = [&](not_null<SurfaceNode*> node) {
+		return node->surface() == sibling;
+	};
+	if (sibling == child->surface() || std::ranges::none_of(_stack, known)) {
+		return;
+	}
+	std::erase(_stack, child);
+	const auto i = std::ranges::find_if(_stack, known);
+	_stack.insert(above ? std::next(i) : i, child);
+	_update();
+}
+
+} // namespace
+
+class Compositor::Output final : public QWaylandOutput {
+public:
+	Output(
+		not_null<Compositor*> compositor,
+		not_null<Ui::RpWidgetWrap*> widget);
 
 private:
 	QWaylandXdgOutputV1 _xdg;
-	std::optional<QQuickWindow> _ownedWindow;
-	base::unique_qptr<Chrome> _chrome;
 	rpl::lifetime _lifetime;
+
 };
 
-Compositor::Chrome::Chrome(
-		Output *output,
-		QQuickWindow *window,
-		QWaylandXdgSurface *xdgSurface,
-		bool windowFollowsSize)
-: QWaylandQuickShellSurfaceItem(window->contentItem()) {
-	base::qt_signal_producer(
-		xdgSurface,
-		&QObject::destroyed
-	) | rpl::on_next([=] {
-		delete this;
+class Compositor::Display final
+	: public Ui::GL::Renderer
+	, public base::has_weak_ptr {
+public:
+	Display(not_null<Compositor*> compositor, Output *output);
+
+	void attach(not_null<Ui::RpWidgetWrap*> widget);
+
+	[[nodiscard]] not_null<Ui::RpWidgetWrap*> widget() const;
+	[[nodiscard]] Output *output() const;
+	[[nodiscard]] bool hasSurface() const;
+	[[nodiscard]] qreal scale() const;
+	[[nodiscard]] rpl::producer<qreal> scaleValue() const;
+
+	void setSurface(QWaylandSurface *surface);
+	void setOrigin(QPoint origin);
+	void setBackground(QColor color);
+	void setParentDisplay(not_null<Display*> parent);
+
+	void init(QOpenGLFunctions &f) override;
+	void deinit(QOpenGLFunctions *f) override;
+	void paint(not_null<QOpenGLWidget*> widget, QOpenGLFunctions &f) override;
+	[[nodiscard]] std::optional<QColor> clearColor() override;
+	void paintFallback(
+		QPainter &p,
+		const QRegion &clip,
+		Ui::GL::Backend backend) override;
+
+private:
+	struct Target {
+		not_null<SurfaceNode*> node;
+		QPoint position;
+	};
+
+	[[nodiscard]] std::vector<Target> targets() const;
+	[[nodiscard]] QRectF opaqueRect() const;
+	[[nodiscard]] std::optional<Target> targetAt(QPointF position) const;
+	[[nodiscard]] std::optional<Target> targetFor(QWaylandView *view) const;
+	[[nodiscard]] QWaylandView *viewAt(QPointF position) const;
+	[[nodiscard]] Display *pointerTarget(QPointF global);
+	void update();
+	void destroyTexture(not_null<SurfaceNode*> node);
+	void updateScale(qreal scale);
+	void requestFrameCallbacks();
+	void sendFrameCallbacks();
+	void syncPointer();
+	void sendMouseMove(not_null<QWaylandSeat*> seat, QPointF global);
+	void sendLocalMouseMove(not_null<QWaylandSeat*> seat, QPointF position);
+	[[nodiscard]] QWaylandDrag *activeDrag(
+		not_null<QWaylandSeat*> seat) const;
+	void sendDragMove(not_null<QWaylandDrag*> drag, QPointF global);
+	void finishDrag(not_null<QWaylandDrag*> drag, bool cancel);
+	void releaseGrab(not_null<QWaylandSeat*> seat);
+	[[nodiscard]] base::EventFilterResult filterEvent(not_null<QEvent*> e);
+
+	const QPointer<Compositor> _compositor;
+	base::unique_qptr<Output> _ownedOutput;
+	QPointer<Output> _output;
+	Ui::RpWidgetWrap *_widget = nullptr;
+	base::flat_map<SurfaceNode*, Ui::GL::Textures<1>> _textures;
+	std::unique_ptr<SurfaceNode> _root;
+	QPoint _origin;
+	QColor _background = Qt::transparent;
+	rpl::variable<qreal> _scale = 1.;
+	rpl::lifetime _scaleLifetime;
+	std::optional<QOpenGLTextureBlitter> _blitter;
+	QPointer<QWaylandView> _grab;
+	QPointer<QWaylandView> _touch;
+	base::weak_ptr<Display> _parentDisplay;
+	base::unique_qptr<QObject> _filter;
+	base::unique_qptr<QObject> _windowFilter;
+	Ui::FrameRequester _frames;
+
+};
+
+class Compositor::Chrome final {
+public:
+	Chrome(
+		not_null<QWaylandXdgSurface*> xdgSurface,
+		not_null<Display*> display,
+		base::unique_qptr<QWidget> window);
+	~Chrome();
+
+	[[nodiscard]] Display *display() const;
+	[[nodiscard]] bool dismissed() const;
+	[[nodiscard]] QPoint geometryPosition() const;
+	[[nodiscard]] rpl::producer<> surfaceCompleted() const;
+	[[nodiscard]] rpl::lifetime &lifetime();
+
+private:
+	void trackGeometry(
+		not_null<QWaylandXdgSurface*> xdgSurface,
+		not_null<Display*> display);
+	void trackUnmap(not_null<QWaylandXdgSurface*> xdgSurface);
+	void updatePopupWindow(const SurfaceGeometry &geometry, qreal scale);
+	void trackToplevel(
+		not_null<QWaylandXdgToplevel*> toplevel,
+		not_null<Display*> display);
+	void sendConfigure(not_null<QWaylandXdgToplevel*> toplevel);
+	void trackSizeLimits(
+		not_null<QWaylandXdgToplevel*> toplevel,
+		not_null<Display*> display);
+	void setupWindow(not_null<QWaylandXdgSurface*> xdgSurface);
+
+	const not_null<QWaylandXdgSurface*> _xdgSurface;
+	const base::weak_ptr<Display> _display;
+	const base::unique_qptr<QWidget> _window;
+	rpl::variable<bool> _completed = false;
+	bool _following = false;
+	bool _dismissed = false;
+	bool _unmapped = false;
+	rpl::lifetime _lifetime;
+
+};
+
+struct Compositor::Private {
+	Private(not_null<Compositor*> compositor, bool gpu)
+	: compositor(compositor)
+	, shell(compositor)
+	, xdgOutput(compositor)
+	, viewporter(compositor)
+	, gpu(gpu) {
+	}
+
+	[[nodiscard]] not_null<Display*> createDisplay(
+		QWidget *parent,
+		Output *output);
+	not_null<Chrome*> addChrome(
+		not_null<QWaylandXdgSurface*> xdgSurface,
+		not_null<Display*> display,
+		base::unique_qptr<QWidget> window);
+	void toplevelCreated(not_null<QWaylandXdgSurface*> xdgSurface);
+	void trackParent(
+		not_null<QWaylandXdgToplevel*> toplevel,
+		not_null<QWidget*> window,
+		rpl::lifetime &lifetime);
+	void popupCreated(
+		not_null<QWaylandXdgPopup*> popup,
+		not_null<QWaylandXdgSurface*> xdgSurface);
+	void showPopup(
+		not_null<QWaylandXdgPopup*> popup,
+		not_null<Chrome*> chrome);
+	void sendPopupPlacement(
+		not_null<QWaylandXdgPopup*> popup,
+		not_null<Chrome*> chrome,
+		not_null<QRect*> sent);
+	void trackSurface(not_null<QWaylandSurface*> surface);
+
+	const not_null<Compositor*> compositor;
+	QWaylandXdgShell shell;
+	QWaylandXdgOutputManagerV1 xdgOutput;
+	QWaylandViewporter viewporter;
+	const bool gpu = false;
+	bool dragging = false;
+	QColor background;
+	base::weak_ptr<Display> display;
+	base::flat_set<quint32> pressedKeys;
+	SurfaceSeeds seeds;
+	base::flat_map<QWaylandXdgSurface*, std::unique_ptr<Chrome>> chromes;
+	base::weak_ptr<Display> grabDisplay;
+	base::weak_ptr<Display> pointerDisplay;
+};
+
+Compositor::Output::Output(
+		not_null<Compositor*> compositor,
+		not_null<Ui::RpWidgetWrap*> widget)
+: QWaylandOutput(compositor, nullptr)
+, _xdg(this, &compositor->_private->xdgOutput) {
+	rpl::combine(
+		ScreenValue(
+			widget->screenValue(),
+			&QScreen::size,
+			&QScreen::geometryChanged),
+		ScreenValue(
+			widget->screenValue(),
+			&QScreen::refreshRate,
+			&QScreen::refreshRateChanged),
+		RatioValue(widget)
+	) | rpl::on_next([=](QSize screenSize, qreal refreshRate, qreal ratio) {
+		const auto scale = OutputScale(ratio);
+		const auto size = QSizeF(screenSize);
+		_xdg.setLogicalSize((size / UnitScale(ratio)).toSize());
+		const QWaylandOutputMode mode(
+			(size * ratio).toSize(),
+			int(std::floor(refreshRate * 1000)));
+		if (mode == currentMode() && scale == scaleFactor()) {
+			return;
+		}
+		addMode(mode, true);
+		setCurrentMode(mode);
+		setScaleFactor(scale);
 	}, _lifetime);
+}
 
-	rpl::single(rpl::empty) | rpl::then(
-		base::qt_signal_producer(
-			view(),
-			&QWaylandView::surfaceChanged
-		)
-	) | rpl::on_next([=] {
-		setOutput(output);
-	}, _lifetime);
+Compositor::Display::Display(not_null<Compositor*> compositor, Output *output)
+: _compositor(compositor.get())
+, _output(output)
+, _frames([=] { sendFrameCallbacks(); }) {
+}
 
-	setShellSurface(xdgSurface);
-	setAutoCreatePopupItems(false);
-	setMoveItem(&_moveItem);
-	_moveItem.setEnabled(false);
-	xdgSurface->setProperty("window", QVariant::fromValue(window));
+void Compositor::Display::attach(not_null<Ui::RpWidgetWrap*> widget) {
+	_widget = widget;
+	const auto raw = widget->rpWidget();
+	raw->setMouseTracking(true);
+	raw->setFocusPolicy(Qt::StrongFocus);
+	raw->setAttribute(Qt::WA_AcceptTouchEvents);
+	if (!_output) {
+		_ownedOutput = base::make_unique_q<Output>(_compositor, widget);
+		_output = _ownedOutput.get();
+	}
+	_scaleLifetime.destroy();
+	RatioValue(widget) | rpl::on_next([=](qreal ratio) {
+		updateScale(UnitScale(ratio));
+	}, _scaleLifetime);
+	const auto filter = [=](not_null<QEvent*> e) {
+		return filterEvent(e);
+	};
+	_filter.reset(base::install_event_filter(raw, filter));
+}
 
-	base::install_event_filter(this, window, [=](not_null<QEvent*> e) {
-		if (e->type() == QEvent::Close) {
-			e->ignore();
-			if (const auto toplevel = xdgSurface->toplevel()) {
-				toplevel->sendClose();
-			} else if (const auto popup = xdgSurface->popup()) {
-				popup->sendPopupDone();
+not_null<Ui::RpWidgetWrap*> Compositor::Display::widget() const {
+	return _widget;
+}
+
+Compositor::Output *Compositor::Display::output() const {
+	return _output;
+}
+
+bool Compositor::Display::hasSurface() const {
+	return _root != nullptr;
+}
+
+qreal Compositor::Display::scale() const {
+	return _scale.current();
+}
+
+rpl::producer<qreal> Compositor::Display::scaleValue() const {
+	return _scale.value();
+}
+
+void Compositor::Display::setSurface(QWaylandSurface *surface) {
+	const auto seat = _compositor ? _compositor->defaultSeat() : nullptr;
+	if (seat && _root && seat->keyboardFocus() == _root->surface()) {
+		seat->setKeyboardFocus(nullptr);
+	}
+	_grab = nullptr;
+	_touch = nullptr;
+	_root = nullptr;
+	if (surface) {
+		if (seat && _widget->rpWidget()->hasFocus()) {
+			seat->setKeyboardFocus(surface);
+		}
+		_root = std::make_unique<SurfaceNode>(
+			surface,
+			_output,
+			[=] { update(); },
+			[=](not_null<SurfaceNode*> node) { destroyTexture(node); },
+			&_compositor->_private->seeds);
+	}
+	update();
+}
+
+void Compositor::Display::setOrigin(QPoint origin) {
+	_origin = origin;
+	update();
+}
+
+void Compositor::Display::setBackground(QColor color) {
+	_background = color;
+	update();
+}
+
+void Compositor::Display::setParentDisplay(not_null<Display*> parent) {
+	_parentDisplay = base::make_weak(parent);
+}
+
+void Compositor::Display::init(QOpenGLFunctions &f) {
+	_blitter.emplace();
+	_blitter->create();
+
+	const auto context = QOpenGLContext::currentContext();
+	const auto widget = static_cast<QOpenGLWidget*>(_widget->rpWidget());
+	// Let QtWaylandCompositor free its textures with the context current
+	QObject::connect(
+		context,
+		&QOpenGLContext::aboutToBeDestroyed,
+		context,
+		[=] { widget->makeCurrent(); });
+}
+
+void Compositor::Display::deinit(QOpenGLFunctions *f) {
+	for (auto &[node, texture] : _textures) {
+		texture.destroy(f);
+	}
+	_textures.clear();
+	if (_blitter && f) {
+		_blitter->destroy();
+	}
+	_blitter.reset();
+}
+
+void Compositor::Display::paint(
+		not_null<QOpenGLWidget*> widget,
+		QOpenGLFunctions &f) {
+	if (!_blitter) {
+		return;
+	}
+	const auto list = targets();
+	const auto factor = widget->devicePixelRatio() * scale();
+	const auto viewport = QRect(
+		QPoint(),
+		widget->size() * widget->devicePixelRatio());
+	f.glEnable(GL_BLEND);
+	f.glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+	auto bound = GLenum();
+	for (const auto &[node, position] : list) {
+		const auto updated = node->view()->advance();
+		const auto buffer = node->view()->currentBuffer();
+		if (!buffer.hasContent()) {
+			continue;
+		}
+		auto id = GLuint();
+		auto target = GLenum(GL_TEXTURE_2D);
+		auto swizzle = false;
+		if (buffer.isSharedMemory()) {
+			auto image = buffer.image();
+			if (image.isNull()) {
+				continue;
 			}
-			return base::EventFilterResult::Cancel;
-		} else if (e->isPointerEvent()) {
-			const auto pe = static_cast<QPointerEvent*>(e.get());
-			if (!xdgSurface->popup() || !pe->isBeginEvent()) {
+			auto &texture = _textures[node.get()];
+			const auto upload = updated || !texture.created();
+			texture.ensureCreated(f);
+			if (upload) {
+				Upload(f, texture, std::move(image));
+			}
+			id = texture.id(0);
+			swizzle = Ui::GL::kSwizzleRedBlue;
+		} else if (const auto texture = buffer.toOpenGLTexture()) {
+			id = texture->textureId();
+			target = GLenum(texture->target());
+		} else {
+			continue;
+		}
+		if (target != bound) {
+			if (bound) {
+				_blitter->release();
+			}
+			bound = target;
+			_blitter->bind(bound);
+		}
+		const auto rect = QRectF(
+			QPointF(position) * factor,
+			QSizeF(node->surface()->destinationSize()) * factor);
+		const auto transform = QOpenGLTextureBlitter::targetTransform(
+			rect,
+			viewport);
+		const auto source = SourceTransform(
+			buffer,
+			SourceRect(node->surface()));
+		if (node->surface()->isOpaque()) {
+			f.glDisable(GL_BLEND);
+		} else {
+			f.glEnable(GL_BLEND);
+		}
+		_blitter->setRedBlueSwizzle(swizzle);
+		_blitter->blit(id, transform, source);
+	}
+	if (bound) {
+		_blitter->release();
+	}
+	requestFrameCallbacks();
+	syncPointer();
+}
+
+std::optional<QColor> Compositor::Display::clearColor() {
+	const auto widget = _widget->rpWidget();
+	const auto ratio = widget->devicePixelRatio();
+	const auto opaque = opaqueRect();
+	const auto covered = QRectF(
+		opaque.topLeft() * ratio,
+		opaque.size() * ratio
+	).toRect();
+	if (covered.contains(QRect(QPoint(), widget->size() * ratio))) {
+		return std::nullopt;
+	}
+	return _background;
+}
+
+void Compositor::Display::paintFallback(
+		QPainter &p,
+		const QRegion &clip,
+		Ui::GL::Backend backend) {
+	const auto opaque = opaqueRect();
+	const auto left = int(std::ceil(opaque.left()));
+	const auto top = int(std::ceil(opaque.top()));
+	const auto right = int(std::floor(opaque.right()));
+	const auto bottom = int(std::floor(opaque.bottom()));
+	const auto covered = QRect(left, top, right - left, bottom - top);
+	p.setCompositionMode(QPainter::CompositionMode_Source);
+	for (const auto &rect : clip - covered) {
+		p.fillRect(rect, _background);
+	}
+	const auto list = targets();
+	const auto factor = scale();
+	for (const auto &[node, position] : list) {
+		node->view()->advance();
+		const auto buffer = node->view()->currentBuffer();
+		if (!buffer.hasContent() || !buffer.isSharedMemory()) {
+			continue;
+		}
+		const auto rect = QRectF(
+			QPointF(position) * factor,
+			QSizeF(node->surface()->destinationSize()) * factor);
+		const auto visible = QRectF(clip.boundingRect()) & rect;
+		if (visible.isEmpty()) {
+			continue;
+		}
+		const auto image = buffer.image();
+		const auto source = SourceRect(node->surface());
+		const auto ratioX = source.width() / rect.width();
+		const auto ratioY = source.height() / rect.height();
+		const auto part = QRectF(
+			source.x() + (visible.x() - rect.x()) * ratioX,
+			source.y() + (visible.y() - rect.y()) * ratioY,
+			visible.width() * ratioX,
+			visible.height() * ratioY
+		).toAlignedRect() & image.rect();
+		if (part.isEmpty()) {
+			continue;
+		}
+		p.setCompositionMode(node->surface()->isOpaque()
+			? QPainter::CompositionMode_Source
+			: QPainter::CompositionMode_SourceOver);
+		p.drawImage(
+			rect,
+			NormalizeAlpha(ImagePart(image, part)),
+			source.translated(-part.topLeft()));
+	}
+	p.setCompositionMode(QPainter::CompositionMode_SourceOver);
+	requestFrameCallbacks();
+	syncPointer();
+}
+
+auto Compositor::Display::targets() const
+-> std::vector<Target> {
+	auto result = std::vector<Target>();
+	const auto add = [&](not_null<SurfaceNode*> node, QPoint position) {
+		result.push_back({ node, position });
+	};
+	if (_root) {
+		_root->enumerate(add, _origin);
+	}
+	return result;
+}
+
+QRectF Compositor::Display::opaqueRect() const {
+	auto result = QRectF();
+	const auto factor = scale();
+	for (const auto &[node, position] : targets()) {
+		const auto surface = node->surface();
+		if (!surface->hasContent() || !surface->isOpaque()) {
+			continue;
+		}
+		const auto rect = QRectF(
+			QPointF(position) * factor,
+			QSizeF(surface->destinationSize()) * factor);
+		if (rect.width() * rect.height() > result.width() * result.height()) {
+			result = rect;
+		}
+	}
+	return result;
+}
+
+std::optional<Compositor::Display::Target> Compositor::Display::targetAt(
+		QPointF position) const {
+	const auto list = targets();
+	const auto point = position / scale();
+	for (const auto &target : list | std::views::reverse) {
+		const auto surface = target.node->surface();
+		const auto local = point - QPointF(target.position);
+		const auto size = QSizeF(surface->destinationSize());
+		if (surface->hasContent()
+				&& QRectF(QPointF(), size).contains(local)
+				&& surface->inputRegionContains(local)) {
+			return target;
+		}
+	}
+	return std::nullopt;
+}
+
+std::optional<Compositor::Display::Target> Compositor::Display::targetFor(
+		QWaylandView *view) const {
+	if (!view) {
+		return std::nullopt;
+	}
+	const auto list = targets();
+	const auto i = std::ranges::find_if(list, [&](const Target &target) {
+		return target.node->view() == view;
+	});
+	return (i != end(list)) ? std::make_optional(*i) : std::nullopt;
+}
+
+QWaylandView *Compositor::Display::viewAt(QPointF position) const {
+	const auto target = targetAt(position);
+	return target ? target->node->view().get() : nullptr;
+}
+
+Compositor::Display *Compositor::Display::pointerTarget(QPointF global) {
+	const auto grab = _compositor->_private->grabDisplay.get();
+	if (grab && grab->_grab) {
+		return grab;
+	}
+	const auto pointer = _compositor->_private->pointerDisplay.get();
+	auto display = pointer ? pointer : this;
+	do {
+		const auto widget = display->_widget->rpWidget();
+		const auto top = widget->window();
+		const auto position = widget->mapFromGlobal(global);
+		const auto hit = top->childAt(top->mapFromGlobal(global).toPoint());
+		if ((pointer || widget->underMouse())
+			&& QRectF(widget->rect()).contains(position)
+			&& (hit ? hit : top) == widget
+			&& display->viewAt(position)) {
+			return display;
+		}
+	} while ((display = display->_parentDisplay.get()));
+	return nullptr;
+}
+
+void Compositor::Display::update() {
+	if (_widget) {
+		_widget->rpWidget()->update();
+	}
+}
+
+void Compositor::Display::destroyTexture(not_null<SurfaceNode*> node) {
+	const auto i = _textures.find(node.get());
+	if (i == end(_textures)) {
+		return;
+	}
+	const auto widget = static_cast<QOpenGLWidget*>(_widget->rpWidget());
+	widget->makeCurrent();
+	const auto context = widget->context();
+	i->second.destroy(
+		(widget->isValid() && QOpenGLContext::currentContext() == context)
+			? context->functions()
+			: nullptr);
+	widget->doneCurrent();
+	_textures.erase(i);
+}
+
+void Compositor::Display::updateScale(qreal scale) {
+	_scale = scale;
+	update();
+}
+
+void Compositor::Display::requestFrameCallbacks() {
+	const auto window = _widget->rpWidget()->window()->windowHandle();
+	if (!window) {
+		sendFrameCallbacks();
+		return;
+	}
+	_frames.request(window);
+}
+
+void Compositor::Display::sendFrameCallbacks() {
+	if (_output) {
+		_output->frameStarted();
+		_output->sendFrameCallbacks();
+	}
+}
+
+void Compositor::Display::syncPointer() {
+	const auto seat = _compositor ? _compositor->defaultSeat() : nullptr;
+	if (!seat) {
+		return;
+	}
+	const auto grab = _compositor->_private->grabDisplay.get();
+	if (QGuiApplication::mouseButtons() || (grab && grab->_grab)) {
+		return;
+	}
+	const auto global = QCursor::pos();
+	const auto display = pointerTarget(global);
+	if (!display) {
+		seat->setMouseFocus(nullptr);
+		return;
+	}
+	const auto widget = display->_widget->rpWidget();
+	const auto position = widget->mapFromGlobal(global);
+	const auto target = display->targetAt(position);
+	const auto pointer = seat->pointer();
+	const auto same = target
+		&& pointer
+		&& (target->node->view() == seat->mouseFocus())
+		&& (position / display->scale() - QPointF(target->position)
+			== pointer->currentLocalPosition());
+	if (!same) {
+		display->sendLocalMouseMove(seat, position);
+	}
+}
+
+void Compositor::Display::sendMouseMove(
+		not_null<QWaylandSeat*> seat,
+		QPointF global) {
+	if (const auto display = pointerTarget(global)) {
+		const auto widget = display->_widget->rpWidget();
+		display->sendLocalMouseMove(seat, widget->mapFromGlobal(global));
+		return;
+	}
+	seat->setMouseFocus(nullptr);
+}
+
+void Compositor::Display::sendLocalMouseMove(
+		not_null<QWaylandSeat*> seat,
+		QPointF position) {
+	const auto target = _grab ? targetFor(_grab) : targetAt(position);
+	if (target) {
+		const auto point = position / scale();
+		seat->sendMouseMoveEvent(
+			target->node->view(),
+			point - QPointF(target->position),
+			point);
+	}
+}
+
+QWaylandDrag *Compositor::Display::activeDrag(
+		not_null<QWaylandSeat*> seat) const {
+	return _compositor->_private->dragging ? seat->drag() : nullptr;
+}
+
+void Compositor::Display::sendDragMove(
+		not_null<QWaylandDrag*> drag,
+		QPointF global) {
+	auto display = this;
+	while (display) {
+		const auto widget = display->_widget->rpWidget();
+		const auto position = widget->mapFromGlobal(global);
+		if (const auto target = display->targetAt(position)) {
+			const auto point = position / display->scale();
+			drag->dragMove(
+				target->node->surface(),
+				point - QPointF(target->position));
+			return;
+		}
+		display = display->_parentDisplay.get();
+	}
+	drag->dragMove(nullptr, QPointF());
+}
+
+void Compositor::Display::finishDrag(
+		not_null<QWaylandDrag*> drag,
+		bool cancel) {
+	_compositor->_private->dragging = false;
+	if (cancel) {
+		drag->dragMove(nullptr, QPointF());
+	}
+	drag->drop();
+}
+
+void Compositor::Display::releaseGrab(not_null<QWaylandSeat*> seat) {
+	const auto drag = (_grab || _touch) ? activeDrag(seat) : nullptr;
+	if (drag) {
+		finishDrag(drag, true);
+	} else if (_grab) {
+		const auto buttons = QGuiApplication::mouseButtons();
+		for (auto bit = 1u; bit <= uint(Qt::MaxMouseButton); bit <<= 1) {
+			const auto button = Qt::MouseButton(bit);
+			if (buttons.testFlag(button)) {
+				seat->sendMouseReleaseEvent(button);
+			}
+		}
+	}
+	if (const auto target = targetFor(_touch)) {
+		seat->sendTouchCancelEvent(target->node->surface()->client());
+	}
+	if (targetFor(seat->mouseFocus())) {
+		seat->setMouseFocus(nullptr);
+	}
+	_grab = nullptr;
+	_touch = nullptr;
+}
+
+base::EventFilterResult Compositor::Display::filterEvent(
+		not_null<QEvent*> e) {
+	const auto seat = (_compositor && _root)
+		? _compositor->defaultSeat()
+		: nullptr;
+	if (!seat) {
+		return base::EventFilterResult::Continue;
+	}
+	switch (e->type()) {
+	case QEvent::MouseButtonPress:
+	case QEvent::MouseButtonDblClick: {
+		const auto event = static_cast<QMouseEvent*>(e.get());
+		const auto global = event->globalPosition();
+		const auto display = pointerTarget(global);
+		if (!display) {
+			if (_widget->rpWidget()->windowType() != Qt::Popup) {
 				return base::EventFilterResult::Continue;
 			}
-			const auto point = pe->points().first();
-			const auto position = point.globalPosition().toPoint();
-			for (QWindow *popup = window
-					; popup && popup->type() == Qt::Popup
-					; popup = popup->transientParent()) {
-				if (popup->geometry().contains(position)) {
-					return base::EventFilterResult::Continue;
+			auto popup = this;
+			while (popup) {
+				const auto raw = popup->_widget->rpWidget();
+				if (raw->windowType() == Qt::Popup) {
+					raw->close();
 				}
+				popup = popup->_parentDisplay.get();
 			}
-			for (QWindow *popup = window
-					; popup && popup->type() == Qt::Popup
-					; popup = popup->transientParent()) {
-				const auto surface = qobject_cast<QWaylandXdgSurface*>(
-					static_cast<QObject*>(popup)->parent());
-				const auto xdgPopup = surface
-					? surface->popup()
-					: nullptr;
-				if (!xdgPopup) {
-					continue;
-				}
-				xdgPopup->sendPopupDone();
-			}
-			e->ignore();
 			return base::EventFilterResult::Cancel;
 		}
-		return base::EventFilterResult::Continue;
-	});
-
-	rpl::single(rpl::empty) | rpl::then(
-		rpl::merge(
-			base::qt_signal_producer(
-				window,
-				&QWindow::widthChanged
-			),
-			base::qt_signal_producer(
-				window,
-				&QWindow::heightChanged
-			)
-		) | rpl::to_empty
-	) | rpl::map([=] {
-		return window->size();
-	}) | rpl::distinct_until_changed(
-	) | rpl::filter([=](const QSize &size) {
-		return !size.isEmpty();
-	}) | rpl::on_next([=](const QSize &size) {
-		if (const auto toplevel = xdgSurface->toplevel()) {
-			toplevel->sendFullscreen(size);
+		if (!display->_grab) {
+			const auto widget = display->_widget->rpWidget();
+			display->_grab = display->viewAt(widget->mapFromGlobal(global));
 		}
-	}, _lifetime);
+		_compositor->_private->grabDisplay = base::make_weak(display);
+		sendMouseMove(seat, global);
+		seat->sendMousePressEvent(event->button());
+		return base::EventFilterResult::Cancel;
+	}
+	case QEvent::MouseMove: {
+		const auto event = static_cast<QMouseEvent*>(e.get());
+		if (const auto drag = activeDrag(seat)) {
+			sendDragMove(drag, event->globalPosition());
+		} else {
+			sendMouseMove(seat, event->globalPosition());
+		}
+		return base::EventFilterResult::Cancel;
+	}
+	case QEvent::MouseButtonRelease: {
+		const auto event = static_cast<QMouseEvent*>(e.get());
+		const auto global = event->globalPosition();
+		const auto display = pointerTarget(global);
+		if (const auto drag = activeDrag(seat)) {
+			finishDrag(drag, false);
+		} else if (display && display->_grab) {
+			seat->sendMouseReleaseEvent(event->button());
+		}
+		if (event->buttons() == Qt::NoButton) {
+			if (display) {
+				display->_grab = nullptr;
+			}
+			sendMouseMove(seat, global);
+		}
+		return base::EventFilterResult::Cancel;
+	}
+	case QEvent::Enter: {
+		const auto event = static_cast<QEnterEvent*>(e.get());
+		sendMouseMove(seat, event->globalPosition());
+		return base::EventFilterResult::Continue;
+	}
+	case QEvent::Leave: {
+		if (!_grab && targetFor(seat->mouseFocus())) {
+			seat->setMouseFocus(nullptr);
+		}
+		return base::EventFilterResult::Continue;
+	}
+	case QEvent::Wheel: {
+		const auto event = static_cast<QWheelEvent*>(e.get());
+		const auto global = event->globalPosition();
+		sendMouseMove(seat, global);
+		if (!pointerTarget(global)) {
+			return base::EventFilterResult::Continue;
+		}
+		const auto delta = event->angleDelta();
+		if (delta.x()) {
+			seat->sendMouseWheelEvent(Qt::Horizontal, delta.x());
+		}
+		if (delta.y()) {
+			seat->sendMouseWheelEvent(Qt::Vertical, delta.y());
+		}
+		return base::EventFilterResult::Cancel;
+	}
+	case QEvent::KeyPress:
+	case QEvent::KeyRelease: {
+		const auto event = static_cast<QKeyEvent*>(e.get());
+		const auto press = (e->type() == QEvent::KeyPress);
+		auto &pressed = _compositor->_private->pressedKeys;
+		const auto keyboard = seat->keyboard();
+		const auto native = event->nativeScanCode();
+		const auto code = (native || !keyboard)
+			? native
+			: keyboard->keyToScanCode(event->key());
+		if (event->isAutoRepeat() || (!press && !pressed.remove(code))) {
+			return base::EventFilterResult::Cancel;
+		}
+		const auto focus = press || !seat->keyboardFocus();
+		if (!focus || seat->setKeyboardFocus(_root->surface())) {
+			if (press) {
+				pressed.emplace(code);
+			}
+			seat->sendFullKeyEvent(event);
+		}
+		return base::EventFilterResult::Cancel;
+	}
+	case QEvent::FocusIn: {
+		seat->setKeyboardFocus(_root->surface());
+		return base::EventFilterResult::Continue;
+	}
+	case QEvent::FocusOut: {
+		if (seat->keyboardFocus() == _root->surface()) {
+			seat->setKeyboardFocus(nullptr);
+		}
+		return base::EventFilterResult::Continue;
+	}
+	case QEvent::Show: {
+		const auto window = _widget->rpWidget()->window()->windowHandle();
+		const auto filter = [=](not_null<QEvent*> e) {
+			const auto pointer = _compositor
+				? &_compositor->_private->pointerDisplay
+				: nullptr;
+			switch (e->type()) {
+			case QEvent::Enter:
+				if (pointer) {
+					*pointer = base::make_weak(this);
+				}
+				break;
+			case QEvent::Leave:
+				if (pointer && pointer->get() == this) {
+					*pointer = nullptr;
+				}
+				break;
+			default:
+				// Qt hands an open Qt::Popup mouse events of other windows
+				if (pointer
+					&& e->isSinglePointEvent()
+					&& window->type() != Qt::Popup) {
+					*pointer = base::make_weak(this);
+				}
+				break;
+			}
+			return base::EventFilterResult::Continue;
+		};
+		_windowFilter.reset(base::install_event_filter(window, filter));
+		return base::EventFilterResult::Continue;
+	}
+	case QEvent::Hide: {
+		releaseGrab(seat);
+		return base::EventFilterResult::Continue;
+	}
+	case QEvent::TouchBegin:
+	case QEvent::TouchUpdate:
+	case QEvent::TouchEnd: {
+		const auto &points = static_cast<QTouchEvent*>(e.get())->points();
+		if (e->type() == QEvent::TouchBegin) {
+			_touch = !points.isEmpty()
+				? viewAt(points.front().position())
+				: nullptr;
+		}
+		if (const auto target = targetFor(_touch)) {
+			const auto surface = target->node->surface();
+			const auto offset = QPointF(target->position);
+			for (const auto &point : points) {
+				seat->sendTouchPointEvent(
+					surface,
+					point.id(),
+					point.position() / scale() - offset,
+					Qt::TouchPointState(point.state()));
+			}
+			seat->sendTouchFrameEvent(surface->client());
+		}
+		if (const auto drag = _touch ? activeDrag(seat) : nullptr) {
+			if (e->type() == QEvent::TouchEnd) {
+				finishDrag(drag, false);
+			} else if (!points.isEmpty()) {
+				const auto &point = points.front();
+				sendDragMove(drag, point.globalPosition());
+			}
+		}
+		if (e->type() == QEvent::TouchEnd) {
+			_touch = nullptr;
+		}
+		e->accept();
+		return base::EventFilterResult::Cancel;
+	}
+	case QEvent::TouchCancel: {
+		if (const auto drag = _touch ? activeDrag(seat) : nullptr) {
+			finishDrag(drag, true);
+		}
+		if (const auto target = targetFor(_touch)) {
+			seat->sendTouchCancelEvent(target->node->surface()->client());
+		}
+		_touch = nullptr;
+		return base::EventFilterResult::Cancel;
+	}
+	default:
+		return base::EventFilterResult::Continue;
+	}
+}
 
-	rpl::single(rpl::empty) | rpl::then(
+Compositor::Chrome::Chrome(
+		not_null<QWaylandXdgSurface*> xdgSurface,
+		not_null<Display*> display,
+		base::unique_qptr<QWidget> window)
+: _xdgSurface(xdgSurface)
+, _display(base::make_weak(display))
+, _window(std::move(window)) {
+	display->setSurface(xdgSurface->surface());
+	trackGeometry(xdgSurface, display);
+	trackUnmap(xdgSurface);
+	if (const auto toplevel = xdgSurface->toplevel()) {
+		trackToplevel(toplevel, display);
+	}
+	if (_window) {
+		setupWindow(xdgSurface);
+	}
+}
+
+Compositor::Chrome::~Chrome() {
+	if (const auto display = _display.get()) {
+		display->setSurface(nullptr);
+	}
+}
+
+Compositor::Display *Compositor::Chrome::display() const {
+	return _display.get();
+}
+
+bool Compositor::Chrome::dismissed() const {
+	return _dismissed;
+}
+
+QPoint Compositor::Chrome::geometryPosition() const {
+	const auto display = _display.get();
+	if (!display || !_xdgSurface->popup()) {
+		return QPoint();
+	}
+	const auto position = WindowGeometry(_xdgSurface).topLeft();
+	return (QPointF(position) * display->scale()).toPoint();
+}
+
+rpl::producer<> Compositor::Chrome::surfaceCompleted() const {
+	return _completed.value() | rpl::filter(rpl::mappers::_1) | rpl::to_empty;
+}
+
+rpl::lifetime &Compositor::Chrome::lifetime() {
+	return _lifetime;
+}
+
+void Compositor::Chrome::trackGeometry(
+		not_null<QWaylandXdgSurface*> xdgSurface,
+		not_null<Display*> display) {
+	auto geometries = rpl::single(rpl::empty) | rpl::then(
 		rpl::merge(
 			base::qt_signal_producer(
 				xdgSurface->surface(),
-				&QWaylandSurface::destinationSizeChanged
-			),
+				&QWaylandSurface::hasContentChanged),
 			base::qt_signal_producer(
-				xdgSurface,
-				&QWaylandXdgSurface::windowGeometryChanged
-			)
-		)
+				xdgSurface->surface(),
+				&QWaylandSurface::destinationSizeChanged),
+			base::qt_signal_producer(
+				xdgSurface.get(),
+				&QWaylandXdgSurface::windowGeometryChanged))
 	) | rpl::map([=] {
-		return xdgSurface->windowGeometry().isValid()
-			? xdgSurface->windowGeometry()
-			: QRect(QPoint(), xdgSurface->surface()->destinationSize());
-	}) | rpl::distinct_until_changed(
-	) | rpl::filter([=](const QRect &geometry) {
-		return geometry.isValid();
-	}) | rpl::on_next([=](const QRect &geometry) {
-		setX(-geometry.x());
-		setY(-geometry.y());
-
-		if (windowFollowsSize) {
-			if (xdgSurface->popup()) {
-				window->setMinimumSize(geometry.size());
-				window->setMaximumSize(geometry.size());
-			} else {
-				window->resize(geometry.size());
+		return xdgSurface->surface()->hasContent()
+			? SurfaceGeometry{
+				.window = WindowGeometry(xdgSurface),
+				.surface = xdgSurface->surface()->destinationSize(),
 			}
+			: SurfaceGeometry();
+	}) | rpl::distinct_until_changed(
+	) | rpl::filter([=](const SurfaceGeometry &geometry) {
+		return geometry.window.isValid() && !geometry.surface.isEmpty();
+	});
+
+	rpl::combine(
+		std::move(geometries),
+		display->scaleValue()
+	) | rpl::on_next([=](const SurfaceGeometry &geometry, qreal scale) {
+		const auto popup = xdgSurface->popup();
+		const auto origin = popup ? QPoint() : -geometry.window.topLeft();
+		if (const auto current = _display.get()) {
+			current->setOrigin(origin);
+		}
+
+		if (_window && popup) {
+			updatePopupWindow(geometry, scale);
+		} else if (_window) {
+			const auto size = QSizeF(geometry.window.size());
+			_following = true;
+			_window->resize((size * scale).toSize());
+			_following = false;
 		}
 
 		_completed = true;
 	}, _lifetime);
+}
 
-	if (const auto toplevel = xdgSurface->toplevel()) {
-		rpl::single(rpl::empty) | rpl::then(
-			base::qt_signal_producer(
-				toplevel,
-				&QWaylandXdgToplevel::titleChanged
-			)
-		) | rpl::map([=] {
-			return toplevel->title();
-		}) | rpl::on_next([=](const QString &title) {
-			window->setTitle(title);
-		}, _lifetime);
-
-		rpl::single(rpl::empty) | rpl::then(
-			base::qt_signal_producer(
-				toplevel,
-				&QWaylandXdgToplevel::fullscreenChanged
-			)
-		) | rpl::map([=] {
-			return toplevel->fullscreen();
-		}) | rpl::on_next([=](bool fullscreen) {
-			if (!fullscreen) {
-				toplevel->sendFullscreen(window->size());
+void Compositor::Chrome::trackUnmap(
+		not_null<QWaylandXdgSurface*> xdgSurface) {
+	const auto surface = xdgSurface->surface();
+	const auto toplevel = QPointer(xdgSurface->toplevel());
+	base::qt_signal_producer(
+		surface,
+		&QWaylandSurface::redraw
+	) | rpl::filter([=] {
+		return !surface->hasContent();
+	}) | rpl::on_next([=] {
+		if (const auto strong = toplevel.data()) {
+			if (_completed.current()) {
+				_completed = false;
+				_unmapped = true;
+				if (_window) {
+					_window->hide();
+				}
+			} else if (base::take(_unmapped)) {
+				sendConfigure(strong);
 			}
-		}, _lifetime);
+		} else if (_window && _completed.current() && !_dismissed) {
+			_window->close();
+		}
+	}, _lifetime);
+}
+
+void Compositor::Chrome::updatePopupWindow(
+		const SurfaceGeometry &geometry,
+		qreal scale) {
+	const auto size = QSizeF(geometry.surface) * scale;
+	const auto full = QRect(QPoint(), size.toSize());
+	const auto content = QRectF(
+		QPointF(geometry.window.topLeft()) * scale,
+		QSizeF(geometry.window.size()) * scale
+	).toRect();
+	_window->createWinId();
+	Ui::Platform::SetWindowMargins(
+		_window.get(),
+		QMargins(
+			content.left(),
+			content.top(),
+			full.right() - content.right(),
+			full.bottom() - content.bottom()));
+	_window->resize(full.size());
+	_window->windowHandle()->setMask(content);
+}
+
+void Compositor::Chrome::trackToplevel(
+		not_null<QWaylandXdgToplevel*> toplevel,
+		not_null<Display*> display) {
+	const auto widget = display->widget();
+	const auto sizes = [=] {
+		return rpl::combine(
+			widget->sizeValue(),
+			display->scaleValue()
+		) | rpl::map([](const QSize &size, qreal scale) {
+			return (QSizeF(size) / scale).toSize();
+		});
+	};
+	auto surfaceSizes = rpl::producer<QSize>();
+	if (_window) {
+		toplevel->sendFullscreen(QSize(0, 0));
+		surfaceSizes = surfaceCompleted(
+		) | rpl::take(1) | rpl::map(sizes) | rpl::flatten_latest();
+	} else {
+		surfaceSizes = sizes();
 	}
+	const auto weak = QPointer<QWaylandXdgToplevel>(toplevel.get());
+	std::move(
+		surfaceSizes
+	) | rpl::filter([=](const QSize &size) {
+		return weak && !size.isEmpty();
+	}) | rpl::on_next([=](const QSize &size) {
+		if (_following) {
+			return;
+		}
+		weak->sendFullscreen(size);
+	}, _lifetime);
+
+	if (_window) {
+		trackSizeLimits(toplevel, display);
+	}
+
+	rpl::merge(
+		base::qt_signal_producer(
+			toplevel.get(),
+			&QWaylandXdgToplevel::setFullscreen
+		) | rpl::to_empty,
+		base::qt_signal_producer(
+			toplevel.get(),
+			&QWaylandXdgToplevel::unsetFullscreen
+		),
+		base::qt_signal_producer(
+			toplevel.get(),
+			&QWaylandXdgToplevel::setMaximized
+		),
+		base::qt_signal_producer(
+			toplevel.get(),
+			&QWaylandXdgToplevel::unsetMaximized
+		)
+	) | rpl::on_next([=] {
+		sendConfigure(toplevel);
+	}, _lifetime);
+}
+
+void Compositor::Chrome::sendConfigure(
+		not_null<QWaylandXdgToplevel*> toplevel) {
+	const auto current = _display.get();
+	if (!current) {
+		return;
+	} else if (_window && !_completed.current()) {
+		toplevel->sendFullscreen(QSize(0, 0));
+		return;
+	}
+	const auto raw = current->widget()->rpWidget();
+	const auto size = QSizeF(raw->size()) / current->scale();
+	toplevel->sendFullscreen(size.toSize());
+}
+
+void Compositor::Chrome::trackSizeLimits(
+		not_null<QWaylandXdgToplevel*> toplevel,
+		not_null<Display*> display) {
+	const auto weak = QPointer<QWaylandXdgToplevel>(toplevel.get());
+	rpl::combine(
+		rpl::single(rpl::empty) | rpl::then(rpl::merge(
+			base::qt_signal_producer(
+				toplevel.get(),
+				&QWaylandXdgToplevel::minSizeChanged),
+			base::qt_signal_producer(
+				toplevel.get(),
+				&QWaylandXdgToplevel::maxSizeChanged))),
+		display->scaleValue()
+	) | rpl::filter([=] {
+		return weak != nullptr;
+	}) | rpl::on_next([=](rpl::empty_value, qreal scale) {
+		_window->setMinimumSize(
+			weak->minSize().expandedTo(QSize(0, 0)) * scale);
+		const auto max = weak->maxSize().expandedTo(QSize(0, 0)) * scale;
+		const auto side = [](int value) {
+			return value ? value : QWIDGETSIZE_MAX;
+		};
+		_window->setMaximumSize(side(max.width()), side(max.height()));
+	}, _lifetime);
+}
+
+void Compositor::Chrome::setupWindow(
+		not_null<QWaylandXdgSurface*> xdgSurface) {
+	const auto toplevel = QPointer(xdgSurface->toplevel());
+	const auto popup = QPointer(xdgSurface->popup());
+	const auto filter = [=](not_null<QEvent*> e) {
+		if (e->type() != QEvent::Close) {
+			return base::EventFilterResult::Continue;
+		} else if (toplevel) {
+			e->ignore();
+			toplevel->sendClose();
+			return base::EventFilterResult::Cancel;
+		} else if (popup) {
+			_dismissed = true;
+			popup->sendPopupDone();
+		}
+		return base::EventFilterResult::Continue;
+	};
+	base::install_event_filter(_window.get(), filter);
+
+	if (!toplevel) {
+		return;
+	}
+	rpl::single(rpl::empty) | rpl::then(
+		base::qt_signal_producer(
+			toplevel.data(),
+			&QWaylandXdgToplevel::titleChanged)
+	) | rpl::map([=] {
+		return toplevel->title();
+	}) | rpl::on_next([=](const QString &title) {
+		_window->setWindowTitle(title);
+	}, _lifetime);
+}
+
+not_null<Compositor::Display*> Compositor::Private::createDisplay(
+		QWidget *parent,
+		Output *output) {
+	auto renderer = std::make_unique<Display>(compositor, output);
+	const auto result = renderer.get();
+	const auto backend = gpu
+		? Ui::GL::Backend::OpenGL
+		: Ui::GL::Backend::Raster;
+	auto surface = Ui::GL::CreateSurface(
+		parent,
+		{ .renderer = std::move(renderer), .backend = backend });
+	result->attach(surface.release());
+	return result;
+}
+
+not_null<Compositor::Chrome*> Compositor::Private::addChrome(
+		not_null<QWaylandXdgSurface*> xdgSurface,
+		not_null<Display*> display,
+		base::unique_qptr<QWidget> window) {
+	const auto remove = [=] { chromes.take(xdgSurface); };
+	QObject::connect(xdgSurface, &QObject::destroyed, &shell, remove);
+	const auto role = xdgSurface->toplevel()
+		? static_cast<QObject*>(xdgSurface->toplevel())
+		: xdgSurface->popup();
+	if (role) {
+		QObject::connect(role, &QObject::destroyed, &shell, remove);
+	}
+	auto chrome = std::make_unique<Chrome>(
+		xdgSurface,
+		display,
+		std::move(window));
+	const auto result = chrome.get();
+	chromes.emplace(xdgSurface, std::move(chrome));
+	return result;
+}
+
+void Compositor::Private::trackSurface(not_null<QWaylandSurface*> surface) {
+	auto &owned = seeds[surface.get()];
+	owned = std::make_unique<SurfaceSeed>();
+	const auto seed = owned.get();
+	base::qt_signal_producer(
+		surface.get(),
+		&QWaylandSurface::childAdded
+	) | rpl::on_next([=](QWaylandSurface *child) {
+		std::erase_if(seed->children, [](const auto &known) {
+			return !known;
+		});
+		seed->children.push_back(child);
+	}, seed->lifetime);
+	base::qt_signal_producer(
+		surface.get(),
+		&QWaylandSurface::parentChanged
+	) | rpl::on_next([=](QWaylandSurface *parent, QWaylandSurface *) {
+		for (const auto &[other, known] : seeds) {
+			if (other != parent) {
+				std::erase(known->children, surface.get());
+			}
+		}
+	}, seed->lifetime);
+	base::qt_signal_producer(
+		surface.get(),
+		&QWaylandSurface::subsurfacePositionChanged
+	) | rpl::on_next([=](const QPoint &position) {
+		seed->position = position;
+	}, seed->lifetime);
+	QObject::connect(
+		surface.get(),
+		&QWaylandSurface::surfaceDestroyed,
+		&shell,
+		[=] { seeds.remove(surface.get()); });
+}
+
+void Compositor::Private::toplevelCreated(
+		not_null<QWaylandXdgSurface*> xdgSurface) {
+	const auto embedded = display.get();
+	if (embedded && !embedded->hasSurface()) {
+		addChrome(xdgSurface, embedded, base::unique_qptr<QWidget>());
+		return;
+	}
+	const auto own = createDisplay(nullptr, nullptr);
+	const auto window = own->widget()->rpWidget();
+	const auto chrome = addChrome(
+		xdgSurface,
+		own,
+		base::unique_qptr<QWidget>(window));
+	chrome->surfaceCompleted(
+	) | rpl::on_next([=] {
+		window->show();
+	}, chrome->lifetime());
+	trackParent(xdgSurface->toplevel(), window, chrome->lifetime());
+}
+
+void Compositor::Private::trackParent(
+		not_null<QWaylandXdgToplevel*> toplevel,
+		not_null<QWidget*> window,
+		rpl::lifetime &lifetime) {
+	rpl::single(rpl::empty) | rpl::then(
+		base::qt_signal_producer(
+			toplevel.get(),
+			&QWaylandXdgToplevel::parentToplevelChanged)
+	) | rpl::on_next([=] {
+		const auto parent = toplevel->parentToplevel();
+		const auto i = parent
+			? chromes.find(parent->xdgSurface())
+			: chromes.end();
+		const auto display = (i != chromes.end())
+			? i->second->display()
+			: nullptr;
+		const auto widget = display ? display->widget()->rpWidget() : nullptr;
+		window->createWinId();
+		window->windowHandle()->setTransientParent(widget
+			? widget->window()->windowHandle()
+			: nullptr);
+	}, lifetime);
+
+	rpl::single(rpl::empty) | rpl::then(
+		base::qt_signal_producer(
+			toplevel.get(),
+			&QWaylandXdgToplevel::modalChanged)
+	) | rpl::on_next([=] {
+		window->setWindowModality(toplevel->isModal()
+			? Qt::WindowModal
+			: Qt::NonModal);
+	}, lifetime);
+}
+
+void Compositor::Private::popupCreated(
+		not_null<QWaylandXdgPopup*> popup,
+		not_null<QWaylandXdgSurface*> xdgSurface) {
+	const auto i = chromes.find(popup->parentXdgSurface());
+	const auto parent = (i != chromes.end()) ? i->second->display() : nullptr;
+	if (!parent || i->second->dismissed()) {
+		popup->sendPopupDone();
+		return;
+	}
+	const auto own = createDisplay(
+		parent->widget()->rpWidget()->window(),
+		parent->output());
+	const auto window = own->widget()->rpWidget();
+	window->setWindowFlags(Qt::Popup);
+	window->setAttribute(Qt::WA_TranslucentBackground);
+	own->setParentDisplay(parent);
+	const auto chrome = addChrome(
+		xdgSurface,
+		own,
+		base::unique_qptr<QWidget>(window));
+	const auto weak = QPointer<QWaylandXdgPopup>(popup.get());
+	chrome->surfaceCompleted() | rpl::on_next([=] {
+		if (const auto strong = weak.data()) {
+			showPopup(strong, chrome);
+		}
+	}, chrome->lifetime());
+}
+
+void Compositor::Private::showPopup(
+		not_null<QWaylandXdgPopup*> popup,
+		not_null<Chrome*> chrome) {
+	const auto i = chromes.find(popup->parentXdgSurface());
+	const auto parent = (i != chromes.end()) ? i->second.get() : nullptr;
+	const auto display = parent ? parent->display() : nullptr;
+	if (!display) {
+		return;
+	}
+	const auto widget = display->widget()->rpWidget();
+	const auto scale = display->scale();
+	const auto origin = parent->geometryPosition();
+	const auto window = chrome->display()->widget()->rpWidget();
+#ifndef DESKTOP_APP_DISABLE_PRIVATE_QT_API
+	const auto anchorRect = popup->anchorRect();
+	const auto anchorSize = QSizeF(anchorRect.size()) * scale;
+	const auto anchor = QRect(
+		(QPointF(anchorRect.topLeft()) * scale).toPoint(),
+		anchorSize.toSize().expandedTo(QSize(1, 1)));
+	const auto offset = QPointF(popup->offset()) * scale;
+	const auto handle = window->windowHandle();
+	handle->setProperty(
+		"_q_waylandPopupAnchorRect",
+		anchor.translated(widget->mapTo(widget->window(), origin)));
+	handle->setProperty(
+		"_q_waylandPopupAnchor",
+		QVariant::fromValue(popup->anchorEdges()));
+	handle->setProperty(
+		"_q_waylandPopupGravity",
+		QVariant::fromValue(popup->gravityEdges()));
+	handle->setProperty(
+		"_q_waylandPopupConstraintAdjustment",
+		ConstraintAdjustment(popup));
+	handle->setProperty("_q_waylandPopupOffset", offset.toPoint());
+#endif // !DESKTOP_APP_DISABLE_PRIVATE_QT_API
+
+	const auto position = QPointF(popup->unconstrainedPosition()) * scale;
+	window->move(widget->mapToGlobal(origin)
+		+ position.toPoint()
+		- chrome->geometryPosition());
+	if (window->windowType() == Qt::Popup) {
+		window->setFocus();
+	}
+	window->show();
+
+	const auto sent = chrome->lifetime().make_state<QRect>(
+		popup->unconstrainedPosition(),
+		popup->positionerSize());
+	const auto weak = QPointer<QWaylandXdgPopup>(popup);
+	chrome->display()->widget()->geometryValue() | rpl::on_next([=] {
+		if (const auto strong = weak.data()) {
+			sendPopupPlacement(strong, chrome, sent);
+		}
+	}, chrome->lifetime());
+}
+
+void Compositor::Private::sendPopupPlacement(
+		not_null<QWaylandXdgPopup*> popup,
+		not_null<Chrome*> chrome,
+		not_null<QRect*> sent) {
+	const auto i = chromes.find(popup->parentXdgSurface());
+	const auto parent = (i != chromes.end()) ? i->second.get() : nullptr;
+	const auto display = parent ? parent->display() : nullptr;
+	const auto own = chrome->display();
+	if (!display || !own) {
+		return;
+	}
+	const auto widget = display->widget()->rpWidget();
+	const auto window = own->widget()->rpWidget();
+	const auto origin = widget->mapToGlobal(parent->geometryPosition());
+	const auto content = window->mapToGlobal(chrome->geometryPosition());
+	const auto relative = QPointF(content - origin) / display->scale();
+	const auto position = relative.toPoint();
+
+	const auto xdgSurface = popup->xdgSurface();
+	const auto geometry = WindowGeometry(xdgSurface);
+	const auto surface = xdgSurface->surface()->destinationSize();
+	const auto requested = (QSizeF(surface) * own->scale()).toSize();
+	const auto shadow = QSizeF(surface - geometry.size());
+	const auto size = (window->size() != requested)
+		? (QSizeF(window->size()) / own->scale() - shadow).toSize()
+		: geometry.size();
+	const auto placement = QRect(position, size);
+	if (placement == *sent) {
+		return;
+	}
+	*sent = placement;
+	popup->sendConfigure(*sent);
 }
 
 Compositor::Compositor(const QByteArray &socketName, bool gpu)
-: _private(std::make_unique<Private>(this)) {
-	connect(&_private->shell, &QWaylandXdgShell::toplevelCreated, [=](
-			QWaylandXdgToplevel *toplevel,
-			QWaylandXdgSurface *xdgSurface) {
-		if (!_private->output || _private->output->chrome()) {
-			const auto output = new Output(this, xdgSurface);
+: _private(std::make_unique<Private>(this, gpu)) {
+	connect(
+		this,
+		&QWaylandCompositor::surfaceCreated,
+		[=](QWaylandSurface *surface) {
+			_private->trackSurface(surface);
+		});
 
-			output->chrome()->surfaceCompleted() | rpl::on_next([=] {
-				output->window()->show();
-			}, _private->lifetime);
-		} else {
-			_private->output->setXdgSurface(xdgSurface);
-		}
-	});
+	connect(
+		&_private->shell,
+		&QWaylandXdgShell::toplevelCreated,
+		[=](QWaylandXdgToplevel*, QWaylandXdgSurface *xdgSurface) {
+			_private->toplevelCreated(xdgSurface);
+		});
 
-	connect(&_private->shell, &QWaylandXdgShell::popupCreated, [=](
-			QWaylandXdgPopup *popup,
-			QWaylandXdgSurface *xdgSurface) {
-		const auto widget = _private->widget;
-		const auto parent = qvariant_cast<QQuickWindow*>(
-			popup->parentXdgSurface()->property("window"));
-		const auto output = qvariant_cast<Output*>(
-			parent->property("output"));
-		const auto window = new QQuickWindow;
-		static_cast<QObject*>(window)->setParent(xdgSurface);
-		window->setProperty("output", QVariant::fromValue(output));
-		const auto chrome = new Chrome(output, window, xdgSurface, true);
-
-		chrome->surfaceCompleted() | rpl::on_next([=] {
-			if (widget && parent == widget->quickWindow()) {
-				window->setTransientParent(widget->window()->windowHandle());
-				window->setPosition(
-					popup->unconstrainedPosition()
-						+ widget->mapToGlobal(QPoint()));
-			} else {
-				window->setTransientParent(parent);
-				window->setPosition(
-					popup->unconstrainedPosition() + parent->position());
-			}
-			window->setFlag(Qt::Popup);
-			window->setColor(Qt::transparent);
-			window->show();
-		}, _private->lifetime);
-	});
+	connect(
+		&_private->shell,
+		&QWaylandXdgShell::popupCreated,
+		[=](QWaylandXdgPopup *popup, QWaylandXdgSurface *xdgSurface) {
+			_private->popupCreated(popup, xdgSurface);
+		});
 
 	if (!gpu) {
 		const auto filter = [](
@@ -334,6 +1862,12 @@ Compositor::Compositor(const QByteArray &socketName, bool gpu)
 
 	setSocketName(socketName);
 	create();
+
+	const auto seat = defaultSeat();
+	connect(seat->drag(), &QWaylandDrag::dragStarted, this, [=] {
+		seat->setMouseFocus(nullptr);
+		_private->dragging = true;
+	});
 }
 
 Compositor::~Compositor() {
@@ -345,15 +1879,18 @@ Compositor::~Compositor() {
 	}
 }
 
-void Compositor::setWidget(QQuickWidget *widget) {
-	_private->widget = widget;
-	setParent(widget);
-	if (widget) {
-		_private->output.emplace(this, widget->quickWindow());
-	} else {
-		_private->output.reset();
+QWidget *Compositor::createWidget(QWidget *parent) {
+	const auto display = _private->createDisplay(parent, nullptr);
+	display->setBackground(_private->background);
+	_private->display = base::make_weak(display);
+	return display->widget()->rpWidget();
+}
+
+void Compositor::setBackground(QColor color) {
+	_private->background = color;
+	if (const auto display = _private->display.get()) {
+		display->setBackground(color);
 	}
 }
 
 } // namespace Webview
-#endif // DESKTOP_APP_WEBVIEW_WAYLAND_COMPOSITOR
