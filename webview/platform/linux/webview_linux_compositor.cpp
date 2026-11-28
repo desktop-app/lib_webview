@@ -432,6 +432,7 @@ public:
 	void setOrigin(QPoint origin);
 	void setBackground(QColor color);
 	void setParentDisplay(not_null<Display*> parent);
+	void setHeld(bool held);
 
 	void init(QOpenGLFunctions &f) override;
 	void deinit(QOpenGLFunctions *f) override;
@@ -477,6 +478,7 @@ private:
 	std::unique_ptr<SurfaceNode> _root;
 	QPoint _origin;
 	QColor _background = Qt::transparent;
+	bool _held = false;
 	rpl::variable<qreal> _scale = 1.;
 	rpl::lifetime _scaleLifetime;
 	std::optional<QOpenGLTextureBlitter> _blitter;
@@ -516,12 +518,15 @@ private:
 	void trackSizeLimits(
 		not_null<QWaylandXdgToplevel*> toplevel,
 		not_null<Display*> display);
+	void setHeld(bool held);
+	void followClient();
 	void setupWindow(not_null<QWaylandXdgSurface*> xdgSurface);
 
 	const not_null<QWaylandXdgSurface*> _xdgSurface;
 	const base::weak_ptr<Display> _display;
 	const base::unique_qptr<QWidget> _window;
 	rpl::variable<bool> _completed = false;
+	bool _held = false;
 	bool _following = false;
 	bool _dismissed = false;
 	bool _unmapped = false;
@@ -688,6 +693,17 @@ void Compositor::Display::setBackground(QColor color) {
 
 void Compositor::Display::setParentDisplay(not_null<Display*> parent) {
 	_parentDisplay = base::make_weak(parent);
+}
+
+void Compositor::Display::setHeld(bool held) {
+	if (_held == held) {
+		return;
+	}
+	_held = held;
+	_widget->rpWidget()->setUpdatesEnabled(!held);
+	if (held) {
+		sendFrameCallbacks();
+	}
 }
 
 void Compositor::Display::init(QOpenGLFunctions &f) {
@@ -944,7 +960,10 @@ Compositor::Display *Compositor::Display::pointerTarget(QPointF global) {
 }
 
 void Compositor::Display::update() {
-	if (_widget) {
+	if (_held) {
+		// Let the client draw the frame we are waiting for
+		sendFrameCallbacks();
+	} else if (_widget) {
 		_widget->rpWidget()->update();
 	}
 }
@@ -1391,10 +1410,7 @@ void Compositor::Chrome::trackGeometry(
 		if (_window && popup) {
 			updatePopupWindow(geometry, scale);
 		} else if (_window) {
-			const auto size = QSizeF(geometry.window.size());
-			_following = true;
-			_window->resize((size * scale).toSize());
-			_following = false;
+			followClient();
 		}
 
 		_completed = true;
@@ -1415,6 +1431,7 @@ void Compositor::Chrome::trackUnmap(
 			if (_completed.current()) {
 				_completed = false;
 				_unmapped = true;
+				setHeld(false);
 				if (_window) {
 					_window->hide();
 				}
@@ -1478,10 +1495,24 @@ void Compositor::Chrome::trackToplevel(
 			return;
 		}
 		weak->sendFullscreen(size);
+		if (_window && _window->isVisible()) {
+			// Commit only once the client has drawn the new size
+			setHeld(true);
+		}
 	}, _lifetime);
 
 	if (_window) {
 		trackSizeLimits(toplevel, display);
+
+		base::qt_signal_producer(
+			_xdgSurface->surface(),
+			&QWaylandSurface::redraw
+		) | rpl::filter([=] {
+			return _held;
+		}) | rpl::on_next([=] {
+			followClient();
+			setHeld(false);
+		}, _lifetime);
 	}
 
 	rpl::merge(
@@ -1544,6 +1575,30 @@ void Compositor::Chrome::trackSizeLimits(
 		};
 		_window->setMaximumSize(side(max.width()), side(max.height()));
 	}, _lifetime);
+}
+
+void Compositor::Chrome::setHeld(bool held) {
+	_held = held;
+	if (const auto display = _display.get()) {
+		display->setHeld(held);
+	}
+}
+
+void Compositor::Chrome::followClient() {
+	const auto display = _display.get();
+	if (!display) {
+		return;
+	}
+	const auto geometry = QSizeF(WindowGeometry(_xdgSurface).size());
+	const auto size = (geometry * display->scale()).toSize();
+	if (size.isEmpty() || _window->size() == size) {
+		return;
+	} else if (_window->isVisible()) {
+		setHeld(true);
+	}
+	_following = true;
+	_window->resize(size);
+	_following = false;
 }
 
 void Compositor::Chrome::setupWindow(
