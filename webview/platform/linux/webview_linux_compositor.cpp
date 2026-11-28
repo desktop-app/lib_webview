@@ -6,28 +6,34 @@
 //
 #include "webview/platform/linux/webview_linux_compositor.h"
 
+#include "base/call_delayed.h"
 #include "base/event_filter.h"
 #include "base/flat_map.h"
 #include "base/flat_set.h"
+#include "base/invoke_queued.h"
 #include "base/qt_signal_producer.h"
 #include "base/unique_qptr.h"
 #include "base/weak_ptr.h"
 #include "ui/gl/gl_image.h"
 #include "ui/gl/gl_surface.h"
 #include "ui/platform/ui_platform_utility.h"
+#include "ui/style/style_core_scale.h"
 #include "ui/painter.h"
 #include "ui/rp_widget.h"
 #include "ui/ui_frame_requester.h"
+#include "webview/platform/linux/webview_linux_data_device.h"
 
+#include <QtCore/QMimeData>
 #include <QtGui/QCursor>
+#include <QtGui/QDrag>
 #include <QtGui/QGuiApplication>
 #include <QtGui/QOpenGLContext>
 #include <QtGui/QScreen>
+#include <QtOpenGL/QOpenGLFramebufferObject>
 #include <QtOpenGL/QOpenGLTexture>
 #include <QtOpenGL/QOpenGLTextureBlitter>
 #include <QtOpenGLWidgets/QOpenGLWidget>
 #include <QtWaylandCompositor/QWaylandClient>
-#include <QtWaylandCompositor/QWaylandDrag>
 #include <QtWaylandCompositor/QWaylandKeyboard>
 #include <QtWaylandCompositor/QWaylandOutput>
 #include <QtWaylandCompositor/QWaylandPointer>
@@ -46,6 +52,7 @@
 namespace Webview {
 namespace {
 
+constexpr auto kDragIconTimeout = crl::time(100);
 constexpr auto kDamageBound = 1 << 24;
 
 struct SurfaceGeometry {
@@ -158,6 +165,117 @@ struct SurfaceTexture {
 		rect.height(),
 		image.bytesPerLine(),
 		image.format());
+}
+
+[[nodiscard]] int PaddedLength(int length, qreal scale) {
+	if (scale <= 0.) {
+		return length;
+	}
+	const auto from = int(std::ceil(length / scale - 0.001));
+	for (auto units = from; units != from + 120; ++units) {
+		const auto pixels = units * scale;
+		if (std::abs(pixels - std::round(pixels)) < 0.01) {
+			return std::max(int(std::round(pixels)), length);
+		}
+	}
+	return length;
+}
+
+[[nodiscard]] QImage BufferImage(
+		const QWaylandBufferRef &buffer,
+		QOpenGLWidget *gl,
+		const QRectF &source,
+		const QRect &target,
+		QSize canvas) {
+	if (buffer.isSharedMemory()) {
+		auto result = QImage(canvas, QImage::Format_ARGB32_Premultiplied);
+		result.fill(Qt::transparent);
+		QPainter p(&result);
+		p.setCompositionMode(QPainter::CompositionMode_Source);
+		p.setRenderHint(QPainter::SmoothPixmapTransform);
+		const auto image = buffer.image();
+		const auto part = source.toAlignedRect() & image.rect();
+		p.drawImage(
+			target,
+			NormalizeAlpha(ImagePart(image, part)),
+			source.translated(-part.topLeft()));
+		p.end();
+		return result;
+	} else if (!gl) {
+		return QImage();
+	}
+	gl->makeCurrent();
+	if (!gl->isValid()
+		|| QOpenGLContext::currentContext() != gl->context()) {
+		return QImage();
+	}
+	auto result = QImage();
+	if (const auto texture = buffer.toOpenGLTexture()) {
+		auto &f = *gl->context()->functions();
+		auto fbo = QOpenGLFramebufferObject(canvas);
+		fbo.bind();
+		f.glViewport(0, 0, canvas.width(), canvas.height());
+		f.glClearColor(0., 0., 0., 0.);
+		f.glClear(GL_COLOR_BUFFER_BIT);
+		f.glDisable(GL_BLEND);
+		auto blitter = QOpenGLTextureBlitter();
+		blitter.create();
+		blitter.bind(texture->target());
+		blitter.blit(
+			texture->textureId(),
+			QOpenGLTextureBlitter::targetTransform(
+				target,
+				QRect(QPoint(), canvas)),
+			SourceTransform(buffer, source));
+		blitter.release();
+		blitter.destroy();
+		fbo.release();
+		result = fbo.toImage();
+	}
+	gl->doneCurrent();
+	return result;
+}
+
+[[nodiscard]] QPixmap SurfacePixmap(
+		not_null<QWaylandSurface*> surface,
+		QOpenGLWidget *gl,
+		qreal scale,
+		qreal visible,
+		qreal hostScale) {
+	auto view = QWaylandView();
+	view.setSurface(surface);
+	view.advance();
+	const auto buffer = view.currentBuffer();
+	const auto size = surface->destinationSize();
+	if (!buffer.hasContent() || size.isEmpty()) {
+		return QPixmap();
+	}
+	const auto source = SourceRect(surface);
+	const auto ratio = std::max(
+		int(std::round(source.width() / size.width())),
+		1);
+	const auto content = size * ratio;
+	const auto cropped = (visible < 1.);
+	const auto frame = cropped
+		? (QSizeF(content) * visible).toSize()
+		: content;
+	// Qt rounds the drag icon window size to whole logical pixels.
+	const auto canvas = cropped
+		? content
+		: QSize(
+			PaddedLength(content.width(), hostScale),
+			PaddedLength(content.height(), hostScale));
+	auto image = BufferImage(
+		buffer,
+		gl,
+		source,
+		QRect(QPoint(), frame),
+		canvas);
+	if (image.isNull()) {
+		return QPixmap();
+	}
+	image.setDevicePixelRatio(ratio / scale);
+	return QPixmap::fromImage(std::move(image));
 }
 
 [[nodiscard]] int OutputScale(qreal ratio) {
@@ -684,6 +802,11 @@ public:
 	void setBackground(QColor color);
 	void setParentDisplay(not_null<Display*> parent);
 	void setHeld(bool held);
+	void releaseGrab(not_null<QWaylandSeat*> seat);
+	void releaseButtons(not_null<QWaylandSeat*> seat);
+	void dropGrab();
+	void cancelTouch(not_null<QWaylandSeat*> seat);
+	[[nodiscard]] bool touching() const;
 	void requestFrameCallbacks();
 
 	void init(QOpenGLFunctions &f) override;
@@ -715,11 +838,10 @@ private:
 	void syncPointer();
 	void sendMouseMove(not_null<QWaylandSeat*> seat, QPointF global);
 	void sendLocalMouseMove(not_null<QWaylandSeat*> seat, QPointF position);
-	[[nodiscard]] QWaylandDrag *activeDrag(
-		not_null<QWaylandSeat*> seat) const;
-	void sendDragMove(not_null<QWaylandDrag*> drag, QPointF global);
-	void finishDrag(not_null<QWaylandDrag*> drag, bool cancel);
-	void releaseGrab(not_null<QWaylandSeat*> seat);
+	[[nodiscard]] DataDeviceManager *dataDevices() const;
+	void sendDragMove(
+		not_null<DataDeviceManager*> drag,
+		not_null<QDropEvent*> e);
 	[[nodiscard]] base::EventFilterResult filterEvent(not_null<QEvent*> e);
 
 	const QPointer<Compositor> _compositor;
@@ -735,7 +857,8 @@ private:
 	rpl::lifetime _scaleLifetime;
 	std::optional<QOpenGLTextureBlitter> _blitter;
 	QPointer<QWaylandView> _grab;
-	QPointer<QWaylandView> _touch;
+	base::flat_map<int, QPointer<QWaylandView>> _touches;
+	QPointer<QWaylandClient> _touchClient;
 	base::weak_ptr<Display> _parentDisplay;
 	base::unique_qptr<QObject> _filter;
 	base::unique_qptr<QObject> _windowFilter;
@@ -846,6 +969,8 @@ struct Compositor::Private {
 		QWaylandClient *client);
 	void updateCursor();
 	void resetCursor();
+	void startHostDrag();
+	void trackDragIcon();
 
 	const not_null<Compositor*> compositor;
 	QWaylandXdgShell shell;
@@ -853,10 +978,10 @@ struct Compositor::Private {
 	QWaylandViewporter viewporter;
 	wl_protocol_logger *logger = nullptr;
 	const bool gpu = false;
-	bool dragging = false;
 	QColor background;
 	base::weak_ptr<Display> display;
 	base::flat_set<quint32> pressedKeys;
+	Qt::MouseButtons pressedButtons;
 	SurfaceSeeds seeds;
 	SurfaceDamages damages;
 	base::flat_map<QWaylandXdgSurface*, std::unique_ptr<Chrome>> chromes;
@@ -868,8 +993,15 @@ struct Compositor::Private {
 	base::weak_ptr<Display> cursorDisplay;
 	rpl::lifetime cursorLifetime;
 	base::weak_ptr<Display> grabDisplay;
+	base::weak_ptr<Display> lastDisplay;
 	base::weak_ptr<Display> pointerDisplay;
+	bool hostDragRunning = false;
+	bool dragIconWaited = false;
+	rpl::lifetime dragIconLifetime;
+	QWaylandView dragIconView;
+	rpl::lifetime dragIconViewLifetime;
 	std::unique_ptr<CursorShapeManager> cursorShapes;
+	std::unique_ptr<DataDeviceManager> dataDevices;
 	rpl::lifetime lifetime;
 };
 
@@ -916,6 +1048,7 @@ void Compositor::Display::attach(not_null<Ui::RpWidgetWrap*> widget) {
 	raw->setMouseTracking(true);
 	raw->setFocusPolicy(Qt::StrongFocus);
 	raw->setAttribute(Qt::WA_AcceptTouchEvents);
+	raw->setAcceptDrops(true);
 	if (!_output) {
 		_ownedOutput = base::make_unique_q<Output>(_compositor, widget);
 		_output = _ownedOutput.get();
@@ -960,7 +1093,7 @@ void Compositor::Display::setSurface(QWaylandSurface *surface) {
 		seat->setKeyboardFocus(nullptr);
 	}
 	_grab = nullptr;
-	_touch = nullptr;
+	_touches.clear();
 	_root = nullptr;
 	if (surface) {
 		if (seat && _widget->rpWidget()->hasFocus()) {
@@ -1343,8 +1476,11 @@ void Compositor::Display::syncPointer() {
 	if (!seat) {
 		return;
 	}
+	const auto drag = dataDevices();
 	const auto grab = _compositor->_private->grabDisplay.get();
-	if (QGuiApplication::mouseButtons() || (grab && grab->_grab)) {
+	if (QGuiApplication::mouseButtons()
+		|| (drag && drag->dragging())
+		|| (grab && grab->_grab)) {
 		return;
 	}
 	const auto global = QCursor::pos();
@@ -1391,45 +1527,25 @@ void Compositor::Display::sendLocalMouseMove(
 	}
 }
 
-QWaylandDrag *Compositor::Display::activeDrag(
-		not_null<QWaylandSeat*> seat) const {
-	return _compositor->_private->dragging ? seat->drag() : nullptr;
+DataDeviceManager *Compositor::Display::dataDevices() const {
+	return _compositor ? _compositor->_private->dataDevices.get() : nullptr;
 }
 
 void Compositor::Display::sendDragMove(
-		not_null<QWaylandDrag*> drag,
-		QPointF global) {
-	auto display = this;
-	while (display) {
-		const auto widget = display->_widget->rpWidget();
-		const auto position = widget->mapFromGlobal(global);
-		if (const auto target = display->targetAt(position)) {
-			const auto point = position / display->scale();
-			drag->dragMove(
-				target->node->surface(),
-				point - QPointF(target->position));
-			return;
-		}
-		display = display->_parentDisplay.get();
-	}
-	drag->dragMove(nullptr, QPointF());
-}
-
-void Compositor::Display::finishDrag(
-		not_null<QWaylandDrag*> drag,
-		bool cancel) {
-	_compositor->_private->dragging = false;
-	if (cancel) {
-		drag->dragMove(nullptr, QPointF());
-	}
-	drag->drop();
+		not_null<DataDeviceManager*> drag,
+		not_null<QDropEvent*> e) {
+	const auto position = e->position();
+	const auto target = targetAt(position);
+	const auto point = position / scale();
+	drag->dragMove(
+		target ? target->node->surface() : nullptr,
+		target ? (point - QPointF(target->position)) : QPointF(),
+		e->mimeData(),
+		e->possibleActions());
 }
 
 void Compositor::Display::releaseGrab(not_null<QWaylandSeat*> seat) {
-	const auto drag = (_grab || _touch) ? activeDrag(seat) : nullptr;
-	if (drag) {
-		finishDrag(drag, true);
-	} else if (_grab) {
+	if (_grab) {
 		const auto buttons = QGuiApplication::mouseButtons();
 		for (auto bit = 1u; bit <= uint(Qt::MaxMouseButton); bit <<= 1) {
 			const auto button = Qt::MouseButton(bit);
@@ -1437,15 +1553,41 @@ void Compositor::Display::releaseGrab(not_null<QWaylandSeat*> seat) {
 				seat->sendMouseReleaseEvent(button);
 			}
 		}
+		_compositor->_private->pressedButtons = {};
 	}
-	if (const auto target = targetFor(_touch)) {
-		seat->sendTouchCancelEvent(target->node->surface()->client());
-	}
+	cancelTouch(seat);
 	if (targetFor(seat->mouseFocus())) {
 		seat->setMouseFocus(nullptr);
 	}
 	_grab = nullptr;
-	_touch = nullptr;
+}
+
+void Compositor::Display::releaseButtons(not_null<QWaylandSeat*> seat) {
+	auto &pressed = _compositor->_private->pressedButtons;
+	for (auto bit = 1u; bit <= uint(Qt::MaxMouseButton); bit <<= 1) {
+		const auto button = Qt::MouseButton(bit);
+		if (pressed.testFlag(button)) {
+			seat->sendMouseReleaseEvent(button);
+		}
+	}
+	pressed = {};
+	_grab = nullptr;
+}
+
+void Compositor::Display::dropGrab() {
+	_grab = nullptr;
+}
+
+void Compositor::Display::cancelTouch(not_null<QWaylandSeat*> seat) {
+	if (const auto client = _touchClient.data()) {
+		seat->sendTouchCancelEvent(client);
+	}
+	_touches.clear();
+	_touchClient = nullptr;
+}
+
+bool Compositor::Display::touching() const {
+	return !_touches.empty();
 }
 
 base::EventFilterResult Compositor::Display::filterEvent(
@@ -1481,15 +1623,24 @@ base::EventFilterResult Compositor::Display::filterEvent(
 			display->_grab = display->viewAt(widget->mapFromGlobal(global));
 		}
 		_compositor->_private->grabDisplay = base::make_weak(display);
+		_compositor->_private->lastDisplay = base::make_weak(display);
 		sendMouseMove(seat, global);
+		auto &pressed = _compositor->_private->pressedButtons;
+		if (pressed.testFlag(event->button())) {
+			// The host broke the implicit grab without a release
+			seat->sendMouseReleaseEvent(event->button());
+		}
+		pressed |= event->button();
 		seat->sendMousePressEvent(event->button());
 		return base::EventFilterResult::Cancel;
 	}
 	case QEvent::MouseMove: {
 		const auto event = static_cast<QMouseEvent*>(e.get());
-		if (const auto drag = activeDrag(seat)) {
-			sendDragMove(drag, event->globalPosition());
-		} else {
+		if (_grab && event->buttons() == Qt::NoButton) {
+			releaseButtons(seat);
+		}
+		const auto drag = dataDevices();
+		if (!drag || !drag->dragging()) {
 			sendMouseMove(seat, event->globalPosition());
 		}
 		return base::EventFilterResult::Cancel;
@@ -1498,9 +1649,13 @@ base::EventFilterResult Compositor::Display::filterEvent(
 		const auto event = static_cast<QMouseEvent*>(e.get());
 		const auto global = event->globalPosition();
 		const auto display = pointerTarget(global);
-		if (const auto drag = activeDrag(seat)) {
-			finishDrag(drag, false);
-		} else if (display && display->_grab) {
+		const auto drag = dataDevices();
+		auto &pressed = _compositor->_private->pressedButtons;
+		const auto forwarded = pressed.testFlag(event->button());
+		pressed &= ~event->button();
+		if (drag && drag->dragging()) {
+			return base::EventFilterResult::Cancel;
+		} else if (forwarded) {
 			seat->sendMouseReleaseEvent(event->button());
 		}
 		if (event->buttons() == Qt::NoButton) {
@@ -1513,6 +1668,9 @@ base::EventFilterResult Compositor::Display::filterEvent(
 	}
 	case QEvent::Enter: {
 		const auto event = static_cast<QEnterEvent*>(e.get());
+		if (_grab && QGuiApplication::mouseButtons() == Qt::NoButton) {
+			releaseButtons(seat);
+		}
 		sendMouseMove(seat, event->globalPosition());
 		return base::EventFilterResult::Continue;
 	}
@@ -1572,11 +1730,20 @@ base::EventFilterResult Compositor::Display::filterEvent(
 	}
 	case QEvent::Show: {
 		const auto window = _widget->rpWidget()->window()->windowHandle();
+		const auto popup = (_parentDisplay.get() != nullptr);
 		const auto filter = [=](not_null<QEvent*> e) {
 			const auto pointer = _compositor
 				? &_compositor->_private->pointerDisplay
 				: nullptr;
 			switch (e->type()) {
+			case QEvent::TouchBegin:
+			case QEvent::TouchUpdate:
+			case QEvent::TouchEnd:
+			case QEvent::TouchCancel:
+				// Qt makes mouse events of touch while any popup is open
+				return popup
+					? filterEvent(e)
+					: base::EventFilterResult::Continue;
 			case QEvent::Enter:
 				if (pointer) {
 					*pointer = base::make_weak(this);
@@ -1608,46 +1775,116 @@ base::EventFilterResult Compositor::Display::filterEvent(
 	case QEvent::TouchBegin:
 	case QEvent::TouchUpdate:
 	case QEvent::TouchEnd: {
-		const auto &points = static_cast<QTouchEvent*>(e.get())->points();
-		if (e->type() == QEvent::TouchBegin) {
-			_touch = !points.isEmpty()
-				? viewAt(points.front().position())
-				: nullptr;
+		const auto event = static_cast<QTouchEvent*>(e.get());
+		const auto receiver = event->target();
+		const auto widget = _widget->rpWidget();
+		if (receiver != widget
+			&& receiver != widget->window()->windowHandle()) {
+			const auto owner = _compositor->_private->lastDisplay.get();
+			const auto raw = owner ? owner->_widget->rpWidget() : nullptr;
+			if (raw
+				&& owner->touching()
+				&& receiver == raw->window()->windowHandle()) {
+				return owner->filterEvent(e);
+			}
+			return base::EventFilterResult::Continue;
 		}
-		if (const auto target = targetFor(_touch)) {
-			const auto surface = target->node->surface();
-			const auto offset = QPointF(target->position);
+		const auto &points = event->points();
+		for (const auto &point : points) {
+			if (point.state() != QEventPoint::Pressed) {
+				continue;
+			} else if (const auto view = viewAt(
+					widget->mapFromGlobal(point.globalPosition()))) {
+				_touches[point.id()] = view;
+				_touchClient = view->surface()->client();
+				_compositor->_private->lastDisplay = base::make_weak(this);
+			}
+		}
+		if (_parentDisplay && !_touchClient) {
+			// Qt closes popups on mouse events made of unaccepted touch
+			return base::EventFilterResult::Continue;
+		}
+		const auto drag = dataDevices();
+		const auto client = (drag && drag->dragging())
+			? nullptr
+			: _touchClient.data();
+		const auto lost = [&](const auto &pair) {
+			return !targetFor(pair.second);
+		};
+		if (client && std::ranges::any_of(_touches, lost)) {
+			cancelTouch(seat);
+		} else if (client) {
 			for (const auto &point : points) {
+				const auto i = _touches.find(point.id());
+				if (i == end(_touches)) {
+					continue;
+				}
+				const auto target = targetFor(i->second);
+				const auto position = widget->mapFromGlobal(
+					point.globalPosition());
 				seat->sendTouchPointEvent(
-					surface,
+					target->node->surface(),
 					point.id(),
-					point.position() / scale() - offset,
+					position / scale() - QPointF(target->position),
 					Qt::TouchPointState(point.state()));
 			}
-			seat->sendTouchFrameEvent(surface->client());
+			seat->sendTouchFrameEvent(client);
 		}
-		if (const auto drag = _touch ? activeDrag(seat) : nullptr) {
-			if (e->type() == QEvent::TouchEnd) {
-				finishDrag(drag, false);
-			} else if (!points.isEmpty()) {
-				const auto &point = points.front();
-				sendDragMove(drag, point.globalPosition());
+		for (const auto &point : points) {
+			if (point.state() == QEventPoint::Released) {
+				_touches.remove(point.id());
 			}
 		}
 		if (e->type() == QEvent::TouchEnd) {
-			_touch = nullptr;
+			_touches.clear();
+			_touchClient = nullptr;
 		}
 		e->accept();
 		return base::EventFilterResult::Cancel;
 	}
 	case QEvent::TouchCancel: {
-		if (const auto drag = _touch ? activeDrag(seat) : nullptr) {
-			finishDrag(drag, true);
+		cancelTouch(seat);
+		return base::EventFilterResult::Cancel;
+	}
+	case QEvent::DragEnter:
+	case QEvent::DragMove: {
+		const auto drag = dataDevices();
+		if (!drag) {
+			return base::EventFilterResult::Continue;
 		}
-		if (const auto target = targetFor(_touch)) {
-			seat->sendTouchCancelEvent(target->node->surface()->client());
+		const auto event = static_cast<QDragMoveEvent*>(e.get());
+		sendDragMove(drag, event);
+		const auto action = drag->dragAction();
+		if (action != Qt::IgnoreAction) {
+			event->setDropAction(action);
+			event->accept();
+		} else if (e->type() == QEvent::DragEnter) {
+			event->acceptProposedAction();
+		} else {
+			event->ignore();
 		}
-		_touch = nullptr;
+		return base::EventFilterResult::Cancel;
+	}
+	case QEvent::DragLeave: {
+		if (const auto drag = dataDevices()) {
+			drag->dragLeave();
+		}
+		return base::EventFilterResult::Cancel;
+	}
+	case QEvent::Drop: {
+		const auto drag = dataDevices();
+		if (!drag) {
+			return base::EventFilterResult::Continue;
+		}
+		const auto event = static_cast<QDropEvent*>(e.get());
+		sendDragMove(drag, event);
+		const auto action = drag->drop(event->mimeData());
+		if (action != Qt::IgnoreAction) {
+			event->setDropAction(action);
+			event->accept();
+		} else {
+			event->ignore();
+		}
 		return base::EventFilterResult::Cancel;
 	}
 	default:
@@ -2215,6 +2452,11 @@ void Compositor::Private::showPopup(
 	window->move(widget->mapToGlobal(origin)
 		+ position.toPoint()
 		- chrome->geometryPosition());
+	const auto grab = grabDisplay.get();
+	if (grab && window->windowType() == Qt::Popup) {
+		// A popup grab replaces the implicit one, like in compositors
+		grab->dropGrab();
+	}
 	if (window->windowType() == Qt::Popup) {
 		window->setFocus();
 	}
@@ -2397,25 +2639,31 @@ void Compositor::Private::updateCursor() {
 	if (!buffer.hasContent() || size.isEmpty()) {
 		widget->setCursor(Qt::BlankCursor);
 		return;
-	} else if (!buffer.isSharedMemory()) {
-		return;
 	}
 	const auto source = SourceRect(surface);
 	const auto ratio = std::max(
 		int(std::round(source.width() / size.width())),
 		1);
-	QImage image(size * ratio, QImage::Format_ARGB32_Premultiplied);
-	{
-		QPainter p(&image);
-		p.setCompositionMode(QPainter::CompositionMode_Source);
-		p.setRenderHint(QPainter::SmoothPixmapTransform);
-		p.drawImage(QRect(QPoint(), image.size()), buffer.image(), source);
+	// QCursor treats a negative hotspot as the image center
+	const auto shift = QPoint(
+		std::max(-cursorHotspot.x(), 0),
+		std::max(-cursorHotspot.y(), 0));
+	auto image = BufferImage(
+		buffer,
+		qobject_cast<QOpenGLWidget*>(widget),
+		source,
+		QRect(shift * ratio, size * ratio),
+		(size + QSize(shift.x(), shift.y())) * ratio);
+	if (image.isNull()) {
+		widget->unsetCursor();
+		return;
 	}
 	image.setDevicePixelRatio(ratio);
+	const auto hotspot = cursorHotspot + shift;
 	widget->setCursor(QCursor(
 		QPixmap::fromImage(std::move(image)),
-		cursorHotspot.x(),
-		cursorHotspot.y()));
+		hotspot.x(),
+		hotspot.y()));
 }
 
 void Compositor::Private::resetCursor() {
@@ -2423,6 +2671,108 @@ void Compositor::Private::resetCursor() {
 		display->widget()->rpWidget()->unsetCursor();
 	}
 	cursorDisplay = nullptr;
+}
+
+void Compositor::Private::startHostDrag() {
+	const auto drag = dataDevices.get();
+	const auto display = lastDisplay.get();
+	const auto pressed = display
+		&& (pressedButtons || display->touching());
+	if (!drag || !drag->dragging() || hostDragRunning) {
+		return;
+	} else if (!pressed || !drag->dragActions()) {
+		drag->cancelDrag();
+		if (display) {
+			display->releaseGrab(compositor->defaultSeat());
+		}
+		trackDragIcon();
+		return;
+	}
+	const auto icon = drag->dragIcon();
+	if (icon && !icon->hasContent() && !dragIconWaited) {
+		dragIconWaited = true;
+		const auto retry = [=] {
+			InvokeQueued(compositor.get(), [=] { startHostDrag(); });
+		};
+		base::qt_signal_producer(
+			icon,
+			&QWaylandSurface::hasContentChanged
+		) | rpl::on_next(retry, dragIconLifetime);
+		base::call_delayed(
+			kDragIconTimeout,
+			dragIconLifetime.make_state<base::has_weak_ptr>(),
+			retry);
+		return;
+	}
+	dragIconLifetime.destroy();
+	dragIconWaited = false;
+	hostDragRunning = true;
+
+	const auto guard = QPointer<Compositor>(compositor.get());
+	const auto qdrag = new QDrag(display->widget()->rpWidget());
+	qdrag->setMimeData(drag->createDragData());
+	const auto scale = display->scale();
+	const auto widget = display->widget()->rpWidget();
+	const auto window = widget->window()->windowHandle();
+	// QT_WIDGETS_HIGHDPI_DOWNSCALE crops raster windows to window DPR.
+	const auto visible = window
+		? (window->devicePixelRatio() / widget->devicePixelRatio())
+		: 1.;
+	const auto hostScale = window
+		? (window->devicePixelRatio()
+			* window->screen()->logicalDotsPerInch()
+			/ style::BaseDpi())
+		: 1.;
+	const auto pixmap = icon
+		? SurfacePixmap(
+			icon,
+			qobject_cast<QOpenGLWidget*>(widget),
+			scale,
+			visible,
+			hostScale)
+		: QPixmap();
+	if (!pixmap.isNull()) {
+		qdrag->setPixmap(pixmap);
+		qdrag->setHotSpot(
+			(QPointF(-drag->dragIconOffset()) * scale).toPoint());
+	}
+	const auto actions = drag->dragActions();
+	const auto result = qdrag->exec(
+		actions,
+		(actions & Qt::CopyAction) ? Qt::CopyAction : Qt::MoveAction);
+	if (!guard) {
+		return;
+	}
+	hostDragRunning = false;
+	if (const auto drag = dataDevices.get()) {
+		drag->dragFinished(result);
+	}
+	if (const auto display = lastDisplay.get()) {
+		display->releaseGrab(compositor->defaultSeat());
+	}
+	trackDragIcon();
+}
+
+void Compositor::Private::trackDragIcon() {
+	dragIconViewLifetime.destroy();
+	const auto drag = dataDevices.get();
+	const auto icon = (drag && drag->dragging()) ? drag->dragIcon() : nullptr;
+	const auto display = icon ? lastDisplay.get() : nullptr;
+	dragIconView.setSurface(display ? icon : nullptr);
+	dragIconView.setOutput(display ? display->output() : nullptr);
+	if (!display) {
+		return;
+	}
+	// The output sends frame callbacks and enter only on display frames
+	base::qt_signal_producer(
+		icon,
+		&QWaylandSurface::redraw
+	) | rpl::on_next([=] {
+		dragIconView.advance();
+		if (const auto current = lastDisplay.get()) {
+			current->requestFrameCallbacks();
+		}
+	}, dragIconViewLifetime);
 }
 
 Compositor::Compositor(const QByteArray &socketName, bool gpu)
@@ -2448,32 +2798,44 @@ Compositor::Compositor(const QByteArray &socketName, bool gpu)
 			_private->popupCreated(popup, xdgSurface);
 		});
 
-	if (!gpu) {
-		const auto filter = [](
-				const wl_client*,
-				const wl_global *global,
-				void*) {
-			const auto name = std::string_view(
-				wl_global_get_interface(global)->name);
-			return name != "wl_drm"
+	const auto filter = [](
+			const wl_client*,
+			const wl_global *global,
+			void *data) {
+		const auto that = static_cast<const Private*>(data);
+		const auto name = std::string_view(
+			wl_global_get_interface(global)->name);
+		if (name == "wl_data_device_manager") {
+			return that->dataDevices
+				&& (global == that->dataDevices->global());
+		}
+		return that->gpu
+			|| (name != "wl_drm"
 				&& name != "zwp_linux_dmabuf_v1"
-				&& name != "wl_eglstream_display";
-		};
-		wl_display_set_global_filter(display(), filter, nullptr);
-	}
+				&& name != "wl_eglstream_display");
+	};
+	wl_display_set_global_filter(display(), filter, _private.get());
 
 	setSocketName(socketName);
 	create();
 
 	const auto seat = defaultSeat();
-	connect(seat->drag(), &QWaylandDrag::dragStarted, this, [=] {
-		seat->setMouseFocus(nullptr);
-		_private->dragging = true;
-	});
+	_private->dataDevices = std::make_unique<DataDeviceManager>(
+		this,
+		seat,
+		[=] {
+			seat->setMouseFocus(nullptr);
+			// An earlier drag may have been cancelled while waiting
+			_private->dragIconLifetime.destroy();
+			_private->dragIconWaited = false;
+			_private->trackDragIcon();
+			InvokeQueued(this, [=] { _private->startHostDrag(); });
+		});
 	_private->setupCursor(seat);
 }
 
 Compositor::~Compositor() {
+	wl_display_set_global_filter(display(), nullptr, nullptr);
 	for (const auto client : clients()) {
 		destroyClient(client);
 	}
