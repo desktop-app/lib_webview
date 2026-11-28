@@ -294,6 +294,10 @@ inline void (*gtk_widget_set_visual)(
 	GtkWidget *widget,
 	GdkVisual *visual);
 inline void (*gtk_widget_queue_resize)(GtkWidget *widget);
+inline void (*gtk_widget_set_size_request)(
+	GtkWidget *widget,
+	gint width,
+	gint height);
 inline GtkSettings *(*gtk_settings_get_default)(void);
 inline gdouble (*gdk_screen_get_resolution)(GdkScreen *screen);
 inline gboolean (*gdk_display_is_composited)(GdkDisplay *display);
@@ -430,6 +434,10 @@ inline void (*gdk_toplevel_size_set_size)(
 	GdkToplevelSize *size,
 	int width,
 	int height);
+inline void (*gdk_toplevel_size_set_min_size)(
+	GdkToplevelSize *size,
+	int min_width,
+	int min_height);
 inline void (*gdk_toplevel_size_set_shadow_width)(
 	GdkToplevelSize *size,
 	int left,

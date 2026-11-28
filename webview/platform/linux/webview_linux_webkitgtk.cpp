@@ -556,6 +556,7 @@ private:
 	[[nodiscard]] QMargins windowFrameExtents() const;
 	void setupToplevelFrameExtents();
 	void updateWindowFrameExtents();
+	void updateMinimumSize();
 	void showWindow();
 	void setupX11Embedding();
 
@@ -619,6 +620,7 @@ private:
 	GtkCssProvider *_backgroundProvider = nullptr;
 	QString _waylandPopupAnchorHandle;
 	QMargins _windowMargins;
+	QSize _initialSize;
 	std::vector<QRectF> _shellDragRegions;
 	std::vector<QRectF> _shellNoDragRegions;
 	bool _windowSupportsAlpha = true;
@@ -770,6 +772,7 @@ bool Instance::create(Config config) {
 	_dataRequestRedirectHost = std::move(config.dataRequestRedirectHost);
 	_windowStyle = config.windowStyle;
 	_windowMargins = config.windowMargins;
+	_initialSize = config.initialSize;
 	_shellMessageToken = std::move(config.shellMessageToken);
 
 	if (_remoting) {
@@ -1094,6 +1097,7 @@ bool Instance::create(Config config) {
 			instance->announceCustomWindowFrame();
 			instance->setupToplevelFrameExtents();
 			instance->updateWindowFrameExtents();
+			instance->updateMinimumSize();
 		}),
 		this);
 	if (!gtk_native_get_surface) {
@@ -1112,6 +1116,7 @@ bool Instance::create(Config config) {
 		G_CALLBACK(+[](Instance *instance) {
 			// GTK 4 takes the shadow width only in compute-size.
 			instance->updateWindowFrameExtents();
+			instance->updateMinimumSize();
 			gtk_widget_queue_resize(instance->_window);
 		}),
 		this);
@@ -1593,6 +1598,21 @@ void Instance::setupToplevelFrameExtents() {
 				margins.top(),
 				margins.bottom());
 
+			auto boundsWidth = 0;
+			auto boundsHeight = 0;
+			gdk_toplevel_size_get_bounds(size, &boundsWidth, &boundsHeight);
+			if (!instance->_initialSize.isEmpty()) {
+				const auto minimum = (instance->_initialSize
+					* PageScale(instance->_window)
+				).shrunkBy(margins).boundedTo(
+					QSize(boundsWidth, boundsHeight)
+				).grownBy(margins);
+				gdk_toplevel_size_set_min_size(
+					size,
+					minimum.width(),
+					minimum.height());
+			}
+
 			// GTK fits the shadow into the bounds too, give it back.
 			auto width = gint();
 			auto height = gint();
@@ -1600,9 +1620,6 @@ void Instance::setupToplevelFrameExtents() {
 				GTK_WINDOW(instance->_window),
 				&width,
 				&height);
-			auto boundsWidth = 0;
-			auto boundsHeight = 0;
-			gdk_toplevel_size_get_bounds(size, &boundsWidth, &boundsHeight);
 			if (width < boundsWidth && height < boundsHeight) {
 				return;
 			}
@@ -1632,6 +1649,16 @@ void Instance::updateWindowFrameExtents() {
 		margins.right(),
 		margins.top(),
 		margins.bottom());
+}
+
+void Instance::updateMinimumSize() {
+	if (!customWindowFrame()
+			|| gtk_native_get_surface
+			|| _initialSize.isEmpty()) {
+		return;
+	}
+	const auto minimum = _initialSize * PageScale(_window);
+	gtk_widget_set_size_request(_window, minimum.width(), minimum.height());
 }
 
 void Instance::showWindow() {

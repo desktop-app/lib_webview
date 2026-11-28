@@ -59,6 +59,7 @@ ResolveResult Resolve(Platform platform) {
 		&& LOAD_LIBRARY_SYMBOL(lib, gtk_style_provider_get_type)
 		&& LOAD_LIBRARY_SYMBOL(lib, gtk_settings_get_default)
 		&& LOAD_LIBRARY_SYMBOL(lib, gtk_widget_queue_resize)
+		&& LOAD_LIBRARY_SYMBOL(lib, gtk_widget_set_size_request)
 		&& LOAD_LIBRARY_SYMBOL(lib, gtk_css_provider_new)
 		&& (LOAD_LIBRARY_SYMBOL(lib, gtk_css_provider_load_from_string)
 			|| LOAD_LIBRARY_SYMBOL(lib, gtk_css_provider_load_from_data))
@@ -173,6 +174,7 @@ ResolveResult Resolve(Platform platform) {
 	LOAD_LIBRARY_SYMBOL(lib, gdk_toplevel_get_type);
 	LOAD_LIBRARY_SYMBOL(lib, gdk_toplevel_size_get_bounds);
 	LOAD_LIBRARY_SYMBOL(lib, gdk_toplevel_size_set_size);
+	LOAD_LIBRARY_SYMBOL(lib, gdk_toplevel_size_set_min_size);
 	LOAD_LIBRARY_SYMBOL(lib, webkit_javascript_result_get_js_value);
 	LOAD_LIBRARY_SYMBOL(lib, webkit_web_context_set_sandbox_enabled);
 	LOAD_LIBRARY_SYMBOL(lib, webkit_web_view_get_default_content_security_policy);
