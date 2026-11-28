@@ -607,7 +607,7 @@ private:
 	Gio::Subprocess _serviceProcess;
 
 	Platform _platform = Platform::Any;
-	Ui::GL::Backend _glBackend;
+	bool _gpu = false;
 	::base::unique_qptr<QWidget> _widget;
 	::base::unique_qptr<QObject> _x11FocusReturnFilter;
 	::base::unique_qptr<Compositor> _compositor;
@@ -670,7 +670,11 @@ Instance::Instance(bool remoting, WindowMode mode)
 #else // DESKTOP_APP_WEBVIEW_WAYLAND_COMPOSITOR
 		: Platform::Any;
 #endif // !DESKTOP_APP_WEBVIEW_WAYLAND_COMPOSITOR
-	_glBackend = Ui::GL::ChooseBackendDefault(Ui::GL::CheckCapabilities());
+	const auto glBackend = Ui::GL::ChooseBackendDefault(
+		Ui::GL::CheckCapabilities());
+	const auto rhiOpenGL = (glBackend == Ui::GL::Backend::QRhi)
+		&& !Ui::GL::WidgetsRhiVulkan();
+	_gpu = (glBackend == Ui::GL::Backend::OpenGL) || rhiOpenGL;
 	startProcess();
 }
 
@@ -723,16 +727,9 @@ bool Instance::create(Config config) {
 			auto widget = qobject_cast<QQuickWidget*>(_widget);
 			if (!widget) {
 				[[maybe_unused]] static const auto Inited = [&] {
-					switch (_glBackend) {
-					case Ui::GL::Backend::Raster:
-						QQuickWindow::setGraphicsApi(
-							QSGRendererInterface::Software);
-						break;
-					case Ui::GL::Backend::OpenGL:
-						QQuickWindow::setGraphicsApi(
-							QSGRendererInterface::OpenGL);
-						break;
-					}
+					QQuickWindow::setGraphicsApi(_gpu
+						? QSGRendererInterface::OpenGL
+						: QSGRendererInterface::Software);
 					return true;
 				}();
 				_widget = ::base::make_unique_q<QQuickWidget>(config.parent);
@@ -2652,9 +2649,8 @@ void Instance::startProcess() {
 	if (_platform == Platform::Wayland && _mode == WindowMode::Embedded) {
 		_compositor.emplace(
 			QByteArray::fromStdString(
-				GLib::path_get_basename(
-					socketPath + "-wayland")),
-			_glBackend != Ui::GL::Backend::Raster);
+				GLib::path_get_basename(socketPath + "-wayland")),
+			_gpu);
 	}
 
 	auto authObserver = Gio::DBusAuthObserver::new_();
