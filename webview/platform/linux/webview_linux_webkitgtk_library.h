@@ -126,6 +126,7 @@ typedef struct _WebKitWebView WebKitWebView;
 typedef struct _WebKitSettings WebKitSettings;
 typedef struct _WebKitScriptDialog WebKitScriptDialog;
 typedef struct _WebKitWebsiteDataManager WebKitWebsiteDataManager;
+typedef struct _WebKitWebsiteData WebKitWebsiteData;
 typedef struct _WebKitWebContext WebKitWebContext;
 typedef struct _WebKitNetworkSession WebKitNetworkSession;
 typedef struct _WebKitCookieManager WebKitCookieManager;
@@ -231,6 +232,11 @@ typedef enum {
 	WEBKIT_COOKIE_POLICY_ACCEPT_NEVER,
 	WEBKIT_COOKIE_POLICY_ACCEPT_NO_THIRD_PARTY,
 } WebKitCookieAcceptPolicy;
+
+typedef enum {
+	WEBKIT_WEBSITE_DATA_MEMORY_CACHE = 1 << 0,
+	WEBKIT_WEBSITE_DATA_DISK_CACHE = 1 << 1,
+} WebKitWebsiteDataTypes;
 
 namespace Webview::WebKitGTK::Library {
 
@@ -635,6 +641,32 @@ inline WebKitCookieManager *(*webkit_network_session_get_cookie_manager)(
 	WebKitNetworkSession *session);
 inline WebKitCookieManager *(*webkit_website_data_manager_get_cookie_manager)(
 	WebKitWebsiteDataManager *manager);
+inline WebKitWebsiteDataManager *(*webkit_network_session_get_website_data_manager)(
+	WebKitNetworkSession *session);
+inline void (*webkit_website_data_manager_fetch)(
+	WebKitWebsiteDataManager *manager,
+	WebKitWebsiteDataTypes types,
+	GCancellable *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer user_data);
+inline GList *(*webkit_website_data_manager_fetch_finish)(
+	WebKitWebsiteDataManager *manager,
+	GAsyncResult *result,
+	GError **error);
+inline void (*webkit_website_data_manager_remove)(
+	WebKitWebsiteDataManager *manager,
+	WebKitWebsiteDataTypes types,
+	GList *website_data,
+	GCancellable *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer user_data);
+inline gboolean (*webkit_website_data_manager_remove_finish)(
+	WebKitWebsiteDataManager *manager,
+	GAsyncResult *result,
+	GError **error);
+inline const char *(*webkit_website_data_get_name)(
+	WebKitWebsiteData *website_data);
+inline void (*webkit_website_data_unref)(WebKitWebsiteData *website_data);
 inline void (*webkit_cookie_manager_set_accept_policy)(
 	WebKitCookieManager *cookie_manager,
 	WebKitCookieAcceptPolicy policy);

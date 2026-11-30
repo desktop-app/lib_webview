@@ -99,6 +99,77 @@ std::string SocketPath;
 	return SetCookiePolicy(manager, WEBKIT_COOKIE_POLICY_ACCEPT_ALWAYS);
 }
 
+constexpr auto kCachedDocumentTypes = WebKitWebsiteDataTypes(
+	WEBKIT_WEBSITE_DATA_MEMORY_CACHE | WEBKIT_WEBSITE_DATA_DISK_CACHE);
+
+struct DropCachedDocumentState {
+	WebKitWebsiteDataManager *manager = nullptr;
+	QString host;
+	Fn<void()> done;
+};
+
+void CachedDocumentRemoved(
+		::GObject *object,
+		GAsyncResult *result,
+		gpointer data) {
+	const auto state = std::unique_ptr<DropCachedDocumentState>(
+		static_cast<DropCachedDocumentState*>(data));
+	webkit_website_data_manager_remove_finish(state->manager, result, nullptr);
+	state->done();
+}
+
+void CachedDocumentsFetched(
+		::GObject *object,
+		GAsyncResult *result,
+		gpointer data) {
+	auto state = std::unique_ptr<DropCachedDocumentState>(
+		static_cast<DropCachedDocumentState*>(data));
+	const auto manager = state->manager;
+	const auto all = webkit_website_data_manager_fetch_finish(
+		manager,
+		result,
+		nullptr);
+	auto matching = (GList*)nullptr;
+	for (auto i = all; i; i = i->next) {
+		const auto record = static_cast<WebKitWebsiteData*>(i->data);
+		const auto name = QString::fromUtf8(
+			webkit_website_data_get_name(record));
+		if (state->host == name || state->host.endsWith(u'.' + name)) {
+			matching = g_list_prepend(matching, record);
+		}
+	}
+	if (matching) {
+		webkit_website_data_manager_remove(
+			manager,
+			kCachedDocumentTypes,
+			matching,
+			nullptr,
+			CachedDocumentRemoved,
+			state.release());
+		g_list_free(matching);
+	} else {
+		state->done();
+	}
+	g_list_free_full(all, GDestroyNotify(webkit_website_data_unref));
+}
+
+void DropCachedDocument(
+		WebKitWebsiteDataManager *manager,
+		const std::string &uri,
+		Fn<void()> done) {
+	const auto url = QUrl(QString::fromStdString(uri));
+	if (!manager || !url.hasFragment() || url.host().isEmpty()) {
+		done();
+		return;
+	}
+	webkit_website_data_manager_fetch(
+		manager,
+		kCachedDocumentTypes,
+		nullptr,
+		CachedDocumentsFetched,
+		new DropCachedDocumentState{ manager, url.host(), std::move(done) });
+}
+
 [[nodiscard]] bool BlockDownloads(::GObject *owner) {
 	if (!owner
 			|| !g_signal_lookup("download-started", G_OBJECT_TYPE(owner))) {
@@ -617,6 +688,7 @@ private:
 	GtkApplication *_application = nullptr;
 	GtkWidget *_window = nullptr;
 	WebKitWebView *_webview = nullptr;
+	WebKitWebsiteDataManager *_websiteDataManager = nullptr;
 	GtkCssProvider *_backgroundProvider = nullptr;
 	QString _waylandPopupAnchorHandle;
 	QMargins _windowMargins;
@@ -992,6 +1064,8 @@ bool Instance::create(Config config) {
 		if (!session) {
 			return false;
 		}
+		_websiteDataManager = webkit_network_session_get_website_data_manager(
+			session);
 		if (restricted || config.allowThirdPartyCookies) {
 			const auto manager = webkit_network_session_get_cookie_manager(
 				session);
@@ -1034,6 +1108,7 @@ bool Instance::create(Config config) {
 		if (!data) {
 			return false;
 		}
+		_websiteDataManager = data;
 		if (restricted || config.allowThirdPartyCookies) {
 			const auto manager = webkit_website_data_manager_get_cookie_manager(
 				data);
@@ -1782,7 +1857,7 @@ bool Instance::decidePolicy(
 		= webkit_navigation_policy_decision_get_navigation_action(
 			navigationDecision);
 	WebKitURIRequest *request = webkit_navigation_action_get_request(action);
-	const gchar *uri = webkit_uri_request_get_uri(request);
+	const auto uri = std::string(webkit_uri_request_get_uri(request));
 	g_object_ref(decision);
 	_master.call_navigation_policy(uri, false, [=](
 			GObjectCpp::Object source_object,
@@ -1791,8 +1866,12 @@ bool Instance::decidePolicy(
 		// Fallback to default decision on object destruction
 		if (!result || !std::get<1>(*result)) {
 			webkit_policy_decision_ignore(decision);
+			g_object_unref(decision);
+			return;
 		}
-		g_object_unref(decision);
+		DropCachedDocument(_websiteDataManager, uri, [=] {
+			g_object_unref(decision);
+		});
 	});
 	return true;
 }

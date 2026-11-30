@@ -1383,7 +1383,11 @@ void Instance::finishRestrictedRules(
 void Instance::navigateNow(const std::string &url) {
 	NSString *string = [NSString stringWithUTF8String:url.c_str()];
 	NSURL *native = [NSURL URLWithString:string];
-	[_webview loadRequest:[NSURLRequest requestWithURL:native]];
+	// WebKit reports the fragment of the cached document in Navigation Timing.
+	[_webview loadRequest:[NSURLRequest
+		requestWithURL:native
+		cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+		timeoutInterval:60.]];
 }
 
 void Instance::navigate(std::string url) {
