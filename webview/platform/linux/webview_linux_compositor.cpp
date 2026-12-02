@@ -6,6 +6,7 @@
 //
 #include "webview/platform/linux/webview_linux_compositor.h"
 
+#include "base/platform/linux/base_linux_xdp_utilities.h"
 #include "base/call_delayed.h"
 #include "base/event_filter.h"
 #include "base/flat_map.h"
@@ -46,6 +47,7 @@
 #include <wayland-server-core.h>
 #include <qwayland-server-cursor-shape-v1.h>
 #include <qwayland-server-fractional-scale-v1.h>
+#include <qwayland-server-xdg-foreign-unstable-v2.h>
 
 #include <cmath>
 #include <ranges>
@@ -959,6 +961,115 @@ void FractionalManager::wp_fractional_scale_manager_v1_get_fractional_scale(
 	_trackedChanges.fire(surface);
 }
 
+class ForeignExported final : public QtWaylandServer::zxdg_exported_v2 {
+public:
+	explicit ForeignExported(Fn<void(wl_resource*)> destroyed);
+
+protected:
+	void zxdg_exported_v2_destroy(Resource *resource) override;
+	void zxdg_exported_v2_destroy_resource(Resource *resource) override;
+
+private:
+	const Fn<void(wl_resource*)> _destroyed;
+
+};
+
+class ForeignExporter final : public QtWaylandServer::zxdg_exporter_v2 {
+public:
+	ForeignExporter(
+		wl_display *display,
+		Fn<QWidget*(QWaylandSurface*)> widget);
+
+protected:
+	void zxdg_exporter_v2_destroy(Resource *resource) override;
+	void zxdg_exporter_v2_export_toplevel(
+		Resource *resource,
+		uint32_t id,
+		wl_resource *surface) override;
+
+private:
+	void sendHandle(
+		wl_resource *exported,
+		uint64 serial,
+		const std::string &id);
+
+	const Fn<QWidget*(QWaylandSurface*)> _widget;
+	ForeignExported _exported;
+	base::flat_map<wl_resource*, uint64> _pending;
+	uint64 _serial = 0;
+	QObject _guard;
+
+};
+
+ForeignExported::ForeignExported(Fn<void(wl_resource*)> destroyed)
+: _destroyed(std::move(destroyed)) {
+}
+
+void ForeignExported::zxdg_exported_v2_destroy(Resource *resource) {
+	wl_resource_destroy(resource->handle);
+}
+
+void ForeignExported::zxdg_exported_v2_destroy_resource(Resource *resource) {
+	_destroyed(resource->handle);
+}
+
+ForeignExporter::ForeignExporter(
+		wl_display *display,
+		Fn<QWidget*(QWaylandSurface*)> widget)
+: zxdg_exporter_v2(display, interfaceVersion())
+, _widget(std::move(widget))
+, _exported([=](wl_resource *exported) {
+	_pending.remove(exported);
+}) {
+}
+
+void ForeignExporter::zxdg_exporter_v2_destroy(Resource *resource) {
+	wl_resource_destroy(resource->handle);
+}
+
+void ForeignExporter::zxdg_exporter_v2_export_toplevel(
+		Resource *resource,
+		uint32_t id,
+		wl_resource *wlSurface) {
+	const auto surface = QWaylandSurface::fromResource(wlSurface);
+	if (!surface || surface->role() != QWaylandXdgToplevel::role()) {
+		wl_resource_post_error(
+			resource->handle,
+			error_invalid_surface,
+			"the surface is not an xdg_toplevel");
+		return;
+	}
+	const auto widget = _widget(surface);
+	const auto exported = _exported.add(
+		resource->client(),
+		id,
+		resource->version())->handle;
+	const auto serial = _pending[exported] = ++_serial;
+	base::Platform::XDP::ParentWindowID(
+		widget ? widget->window()->windowHandle() : nullptr,
+		crl::guard(&_guard, [=](std::string id) {
+			sendHandle(exported, serial, id);
+		}));
+}
+
+void ForeignExporter::sendHandle(
+		wl_resource *exported,
+		uint64 serial,
+		const std::string &id) {
+	const auto i = _pending.find(exported);
+	if (i == _pending.end() || i->second != serial) {
+		return;
+	}
+	_pending.erase(i);
+	// Portals resolve the handle with the host compositor
+	constexpr auto prefix = std::string_view("wayland:");
+	_exported.send_handle(
+		exported,
+		(id.starts_with(prefix)
+			? QString::fromStdString(id.substr(prefix.size()))
+			: QString()));
+}
+
 } // namespace
 
 class Compositor::Output final : public QWaylandOutput {
@@ -1150,6 +1261,7 @@ struct Compositor::Private {
 		not_null<QRect*> sent);
 	void trackSurface(not_null<QWaylandSurface*> surface);
 	[[nodiscard]] Display *displayFor(QWaylandView *view) const;
+	[[nodiscard]] QWidget *widgetFor(QWaylandSurface *surface) const;
 	[[nodiscard]] Display *cursorTarget(
 		not_null<QWaylandSeat*> seat,
 		QWaylandClient *client);
@@ -1198,6 +1310,7 @@ struct Compositor::Private {
 	rpl::lifetime dragIconViewLifetime;
 	std::unique_ptr<CursorShapeManager> cursorShapes;
 	std::unique_ptr<FractionalManager> fractionalScales;
+	std::unique_ptr<ForeignExporter> foreignExporter;
 	std::unique_ptr<DataDeviceManager> dataDevices;
 	rpl::lifetime lifetime;
 };
@@ -2779,6 +2892,16 @@ auto Compositor::Private::displayFor(QWaylandView *view) const
 	return nullptr;
 }
 
+QWidget *Compositor::Private::widgetFor(QWaylandSurface *surface) const {
+	for (const auto &[xdgSurface, chrome] : chromes) {
+		if (xdgSurface->surface() == surface) {
+			const auto display = chrome->display();
+			return display ? display->widget()->rpWidget() : nullptr;
+		}
+	}
+	return nullptr;
+}
+
 Compositor::Display *Compositor::Private::cursorTarget(
 		not_null<QWaylandSeat*> seat,
 		QWaylandClient *client) {
@@ -3088,6 +3211,12 @@ Compositor::Compositor(const QByteArray &socketName, bool gpu)
 			return embedded
 				? embedded->widget()->rpWidget()->devicePixelRatio()
 				: 1.;
+		});
+
+	_private->foreignExporter = std::make_unique<ForeignExporter>(
+		display(),
+		[=](QWaylandSurface *surface) {
+			return _private->widgetFor(surface);
 		});
 
 	const auto seat = defaultSeat();
