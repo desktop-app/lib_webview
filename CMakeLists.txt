@@ -79,6 +79,7 @@ elseif (LINUX)
             ${third_party_loc}/wayland-protocols/staging/fractional-scale/fractional-scale-v1.xml
             ${third_party_loc}/wayland-protocols/unstable/primary-selection/primary-selection-unstable-v1.xml
             ${third_party_loc}/wayland-protocols/unstable/tablet/tablet-unstable-v2.xml
+            ${third_party_loc}/wayland-protocols/unstable/xdg-foreign/xdg-foreign-unstable-v2.xml
         )
     else()
         remove_target_sources(lib_webview ${src_loc}
