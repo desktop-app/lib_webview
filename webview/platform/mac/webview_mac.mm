@@ -25,7 +25,9 @@
 #include <QtWidgets/QWidget>
 
 #import <Foundation/Foundation.h>
+#import <CFNetwork/CFNetwork.h>
 #import <WebKit/WebKit.h>
+#import <Network/Network.h>
 
 // Private WebKit API. Everything using it is guarded by respondsToSelector,
 // _WKFeature / _WKInternalDebugFeature are matched by their string key.
@@ -291,10 +293,19 @@ void PermissionDecision::resolve(bool allowed) {
 
 @end // @implementation RedirectDelegate
 
+@interface ProxyState : NSObject {
+@public
+	std::optional<Webview::ProxySettings> settings;
+}
+@end // @interface ProxyState
+
+@implementation ProxyState
+@end // @implementation ProxyState
+
 @interface Handler : NSObject<WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate, WKURLSchemeHandler> {
 }
 
-- (id) initWithMessageHandler:(std::function<void(Webview::Message)>)messageHandler navigationPolicyHandler:(std::function<bool(std::string,bool)>)navigationPolicyHandler navigationStartHandler:(std::function<void()>)navigationStartHandler navigationDoneHandler:(std::function<void(bool)>)navigationDoneHandler dialogHandler:(std::function<Webview::DialogResult(Webview::DialogArgs)>)dialogHandler dataRequested:(std::function<void(id<WKURLSchemeTask>,bool)>)dataRequested permissionRequested:(PermissionRequested)permissionRequested updateStates:(std::function<void()>)updateStates dataDomain:(std::string)dataDomain dataRequestRedirectHost:(std::string)dataRequestRedirectHost restricted:(BOOL)restricted;
+- (id) initWithMessageHandler:(std::function<void(Webview::Message)>)messageHandler navigationPolicyHandler:(std::function<bool(std::string,bool)>)navigationPolicyHandler navigationStartHandler:(std::function<void()>)navigationStartHandler navigationDoneHandler:(std::function<void(bool)>)navigationDoneHandler dialogHandler:(std::function<Webview::DialogResult(Webview::DialogArgs)>)dialogHandler dataRequested:(std::function<void(id<WKURLSchemeTask>,bool)>)dataRequested permissionRequested:(PermissionRequested)permissionRequested updateStates:(std::function<void()>)updateStates dataDomain:(std::string)dataDomain dataRequestRedirectHost:(std::string)dataRequestRedirectHost proxySettings:(std::optional<Webview::ProxySettings>)proxySettings restricted:(BOOL)restricted;
 - (void) userContentController:(WKUserContentController *)userContentController didReceiveScriptMessage:(WKScriptMessage *)message;
 - (void) webView:(WKWebView *)webView decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler;
 - (void) observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object change:(NSDictionary<NSKeyValueChangeKey,id> *)change context:(void *)context;
@@ -344,7 +355,7 @@ void PermissionDecision::resolve(bool allowed) {
 	BOOL _restricted;
 }
 
-- (id) initWithMessageHandler:(std::function<void(Webview::Message)>)messageHandler navigationPolicyHandler:(std::function<bool(std::string,bool)>)navigationPolicyHandler navigationStartHandler:(std::function<void()>)navigationStartHandler navigationDoneHandler:(std::function<void(bool)>)navigationDoneHandler dialogHandler:(std::function<Webview::DialogResult(Webview::DialogArgs)>)dialogHandler dataRequested:(std::function<void(id<WKURLSchemeTask>,bool)>)dataRequested permissionRequested:(PermissionRequested)permissionRequested updateStates:(std::function<void()>)updateStates dataDomain:(std::string)dataDomain dataRequestRedirectHost:(std::string)dataRequestRedirectHost restricted:(BOOL)restricted {
+- (id) initWithMessageHandler:(std::function<void(Webview::Message)>)messageHandler navigationPolicyHandler:(std::function<bool(std::string,bool)>)navigationPolicyHandler navigationStartHandler:(std::function<void()>)navigationStartHandler navigationDoneHandler:(std::function<void(bool)>)navigationDoneHandler dialogHandler:(std::function<Webview::DialogResult(Webview::DialogArgs)>)dialogHandler dataRequested:(std::function<void(id<WKURLSchemeTask>,bool)>)dataRequested permissionRequested:(PermissionRequested)permissionRequested updateStates:(std::function<void()>)updateStates dataDomain:(std::string)dataDomain dataRequestRedirectHost:(std::string)dataRequestRedirectHost proxySettings:(std::optional<Webview::ProxySettings>)proxySettings restricted:(BOOL)restricted {
 	if (self = [super init]) {
 		_messageHandler = std::move(messageHandler);
 		_navigationPolicyHandler = std::move(navigationPolicyHandler);
@@ -360,8 +371,31 @@ void PermissionDecision::resolve(bool allowed) {
 		if (!_dataRequestRedirectHost.empty()) {
 			_redirectDelegate = [[RedirectDelegate alloc]
 				initWithHost:_dataRequestRedirectHost];
+			const auto sessionConfiguration =
+				NSURLSessionConfiguration.ephemeralSessionConfiguration;
+			if (proxySettings) {
+				const auto &proxy = *proxySettings;
+				NSString *host = stdToNS(proxy.host);
+				const auto settings = [@{
+					(__bridge NSString *)kCFNetworkProxiesSOCKSEnable: @YES,
+					(__bridge NSString *)kCFNetworkProxiesSOCKSProxy: host,
+					(__bridge NSString *)kCFNetworkProxiesSOCKSPort:
+						[NSNumber numberWithInt:QString::fromStdString(proxy.port).toInt()],
+				} mutableCopy];
+				[host release];
+				if (!proxy.username.empty()) {
+					NSString *username = stdToNS(proxy.username);
+					NSString *password = stdToNS(proxy.password);
+					settings[(__bridge NSString *)kCFNetworkProxiesSOCKSUser] = username;
+					settings[(__bridge NSString *)kCFNetworkProxiesSOCKSPassword] = password;
+					[username release];
+					[password release];
+				}
+				sessionConfiguration.connectionProxyDictionary = settings;
+				[settings release];
+			}
 			_redirectSession = [[NSURLSession
-				sessionWithConfiguration:NSURLSessionConfiguration.ephemeralSessionConfiguration
+				sessionWithConfiguration:sessionConfiguration
 				delegate:_redirectDelegate
 				delegateQueue:nil] retain];
 		}
@@ -732,6 +766,59 @@ void PermissionDecision::resolve(bool allowed) {
 namespace Webview {
 namespace {
 
+[[nodiscard]] NSMapTable<WKWebsiteDataStore*, ProxyState*> *ProxyStates() {
+	static const auto states = [[NSMapTable alloc]
+		initWithKeyOptions:NSPointerFunctionsWeakMemory
+			| NSPointerFunctionsObjectPointerPersonality
+		valueOptions:NSPointerFunctionsStrongMemory
+		capacity:0];
+	return states;
+}
+
+[[nodiscard]] bool ApplyProxySettings(
+		WKWebsiteDataStore *store,
+		const std::optional<ProxySettings> &settings) API_AVAILABLE(macos(14.0)) {
+	const auto states = ProxyStates();
+	const auto state = [states objectForKey:store];
+	if (state && state->settings == settings) {
+		return true;
+	} else if (!settings && !state) {
+		// Do not overwrite proxy configurations installed by other clients.
+		return true;
+	}
+	if (settings) {
+		const auto &proxy = *settings;
+		const auto endpoint = nw_endpoint_create_host(
+			proxy.host.c_str(),
+			proxy.port.c_str());
+		if (!endpoint) {
+			return false;
+		}
+		const auto proxyConfig = nw_proxy_config_create_socksv5(endpoint);
+		nw_release(endpoint);
+		if (!proxyConfig) {
+			return false;
+		}
+		if (!proxy.username.empty()) {
+			nw_proxy_config_set_username_and_password(
+				proxyConfig,
+				proxy.username.c_str(),
+				proxy.password.c_str());
+		}
+		store.proxyConfigurations = @[ (id)proxyConfig ];
+		nw_release(proxyConfig);
+	} else {
+		store.proxyConfigurations = @[];
+	}
+	if (!state) {
+		const auto added = [[ProxyState alloc] init];
+		[states setObject:added forKey:store];
+		[added release];
+	}
+	[states objectForKey:store]->settings = settings;
+	return true;
+}
+
 class Instance final : public Interface, public base::has_weak_ptr {
 public:
 	explicit Instance(Config config);
@@ -750,6 +837,9 @@ public:
 	void setInteractionHandler(Fn<void()> handler) override;
 
 	QWidget *widget() override;
+	[[nodiscard]] bool failed() const {
+		return _failed;
+	}
 
 	void refreshNavigationHistoryState() override;
 	auto navigationHistoryState()
@@ -850,6 +940,7 @@ private:
 	int _taskAutoincrement = 0;
 	id _eventMonitor = nil;
 	Fn<void()> _interactionHandler;
+	bool _failed = false;
 
 };
 
@@ -929,7 +1020,7 @@ Instance::Instance(Config config) {
 	const auto handler = restricted
 		? [RestrictedHandler alloc]
 		: [Handler alloc];
-	_handler = [handler initWithMessageHandler:config.messageHandler navigationPolicyHandler:config.navigationPolicyHandler navigationStartHandler:config.navigationStartHandler navigationDoneHandler:config.navigationDoneHandler dialogHandler:config.dialogHandler dataRequested:handleDataRequest permissionRequested:handlePermissionRequest updateStates:updateStates dataDomain:_dataDomain dataRequestRedirectHost:std::move(config.dataRequestRedirectHost) restricted:restricted];
+	_handler = [handler initWithMessageHandler:config.messageHandler navigationPolicyHandler:config.navigationPolicyHandler navigationStartHandler:config.navigationStartHandler navigationDoneHandler:config.navigationDoneHandler dialogHandler:config.dialogHandler dataRequested:handleDataRequest permissionRequested:handlePermissionRequest updateStates:updateStates dataDomain:_dataDomain dataRequestRedirectHost:std::move(config.dataRequestRedirectHost) proxySettings:config.proxySettings restricted:restricted];
 	_dataRequestHandler = std::move(config.dataRequestHandler);
 	_permissionHandler = std::move(config.permissionHandler);
 	[configuration setURLSchemeHandler:_handler forURLScheme:stdToNS(_dataProtocol)];
@@ -941,6 +1032,24 @@ Instance::Instance(Config config) {
 				[uuid release];
 			}
 		}
+	}
+	if (@available(macOS 14, *)) {
+		auto store = configuration.websiteDataStore;
+		if (!store) {
+			store = [WKWebsiteDataStore defaultDataStore];
+		}
+		if (!ApplyProxySettings(store, config.proxySettings)) {
+			_failed = true;
+			_manager = nullptr;
+			[configuration release];
+			return;
+		}
+	} else if (config.proxySettings) {
+		// Older macOS cannot apply proxy settings, fail instead of leaking.
+		_failed = true;
+		_manager = nullptr;
+		[configuration release];
+		return;
 	}
 	_webview = [[WKWebView alloc] initWithFrame:NSZeroRect configuration:configuration];
 	if (@available(macOS 13.3, *)) {
@@ -1508,10 +1617,24 @@ bool SeparateStorageIdSupported() {
 }
 
 std::unique_ptr<Interface> CreateInstance(Config config) {
+	if (config.proxySettings) {
+		if (config.proxySettings->type != ProxyType::SOCKS5
+			|| !ProxyUri(*config.proxySettings)) {
+			return nullptr;
+		}
+		if (@available(macOS 14.0, *)) {
+		} else {
+			return nullptr;
+		}
+	}
 	if (!Supported()) {
 		return nullptr;
 	}
-	return std::make_unique<Instance>(std::move(config));
+	auto result = std::make_unique<Instance>(std::move(config));
+	if (result->failed()) {
+		return nullptr;
+	}
+	return result;
 }
 
 std::string GenerateStorageToken() {

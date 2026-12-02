@@ -23,6 +23,7 @@
 #include "base/event_filter.h"
 #include "ui/gl/gl_detection.h"
 #include "ui/style/style_core_scale.h"
+#include "webview/webview_interface.h"
 
 #include <QtCore/QJsonDocument>
 #include <QtCore/QJsonArray>
@@ -69,6 +70,10 @@ constexpr auto kMasterObjectPath
 constexpr auto kHelperObjectPath
 	= "/org/desktop_app/GtkIntegration/Webview/Helper";
 constexpr auto kDataHost = "127.0.0.1";
+constexpr const char *kDataProxyIgnoreHosts[] = {
+	kDataHost,
+	nullptr,
+};
 constexpr auto kExternalShellFallbackBackground = "#eeeeee";
 constexpr auto kMaxScriptMessageBytes = 64 * 1024 * 1024;
 constexpr auto kExternalMessageType = "tdesktop_external_bot_webapp";
@@ -797,6 +802,19 @@ bool Instance::create(Config config) {
 		const auto restrictedOrigin = _restrictedOrigin;
 		const auto restrictedContentSecurityPolicy
 			= _restrictedContentSecurityPolicy;
+		const auto proxyEnabled = config.proxySettings.has_value();
+		const auto proxyHost = proxyEnabled
+			? config.proxySettings->host
+			: std::string();
+		const auto proxyPort = proxyEnabled
+			? config.proxySettings->port
+			: std::string();
+		const auto proxyUsername = proxyEnabled
+			? config.proxySettings->username
+			: std::string();
+		const auto proxyPassword = proxyEnabled
+			? config.proxySettings->password
+			: std::string();
 		_helper.call_create(
 			debug,
 			r,
@@ -816,6 +834,11 @@ bool Instance::create(Config config) {
 			allowThirdPartyCookies,
 			restrictedOrigin,
 			restrictedContentSecurityPolicy,
+			proxyEnabled,
+			proxyHost,
+			proxyPort,
+			proxyUsername,
+			proxyPassword,
 			[&](GObjectCpp::Object source_object, Gio::AsyncResult res) {
 				success = _helper.call_create_finish(res, nullptr);
 				loop.quit();
@@ -983,6 +1006,27 @@ bool Instance::create(Config config) {
 			&& !webkit_web_view_get_default_content_security_policy) {
 		return false;
 	}
+	const auto proxySettings = [&]() -> WebKitNetworkProxySettings* {
+		if (!config.proxySettings
+			|| config.proxySettings->type != ProxyType::SOCKS5) {
+			return nullptr;
+		}
+		const auto uri = ProxyUri(*config.proxySettings);
+		return uri
+			? webkit_network_proxy_settings_new(
+				uri->c_str(),
+				kDataProxyIgnoreHosts)
+			: nullptr;
+	}();
+	if (config.proxySettings && !proxySettings) {
+		LOG(("WebView Error: Could not apply proxy settings."));
+		return false;
+	}
+	const auto proxyGuard = gsl::finally([&] {
+		if (proxySettings) {
+			webkit_network_proxy_settings_free(proxySettings);
+		}
+	});
 	if (webkit_network_session_new) {
 		const auto session = restricted
 			? webkit_network_session_new_ephemeral()
@@ -991,6 +1035,17 @@ bool Instance::create(Config config) {
 				baseCache.c_str());
 		if (!session) {
 			return false;
+		}
+		if (proxySettings) {
+			if (!webkit_network_session_set_proxy_settings) {
+				g_critical("Proxy settings API is unavailable.");
+				g_object_unref(session);
+				return false;
+			}
+			webkit_network_session_set_proxy_settings(
+				session,
+				WEBKIT_NETWORK_PROXY_MODE_CUSTOM,
+				proxySettings);
 		}
 		if (restricted || config.allowThirdPartyCookies) {
 			const auto manager = webkit_network_session_get_cookie_manager(
@@ -1033,6 +1088,17 @@ bool Instance::create(Config config) {
 				nullptr);
 		if (!data) {
 			return false;
+		}
+		if (proxySettings) {
+			if (!webkit_website_data_manager_set_network_proxy_settings) {
+				g_critical("Proxy settings API is unavailable.");
+				g_object_unref(data);
+				return false;
+			}
+			webkit_website_data_manager_set_network_proxy_settings(
+				data,
+				WEBKIT_NETWORK_PROXY_MODE_CUSTOM,
+				proxySettings);
 		}
 		if (restricted || config.allowThirdPartyCookies) {
 			const auto manager = webkit_website_data_manager_get_cookie_manager(
@@ -3019,7 +3085,12 @@ void Instance::registerHelperMethodHandlers() {
 			int initialHeight,
 			bool allowThirdPartyCookies,
 			const std::string &restrictedOrigin,
-			const std::string &restrictedContentSecurityPolicy) {
+			const std::string &restrictedContentSecurityPolicy,
+			bool proxyEnabled,
+			const std::string &proxyHost,
+			const std::string &proxyPort,
+			const std::string &proxyUsername,
+			const std::string &proxyPassword) {
 		if (!create({
 			.opaqueBg = QColor(r, g, b, a),
 			.userDataPath = path,
@@ -3037,6 +3108,15 @@ void Instance::registerHelperMethodHandlers() {
 			.restrictedOrigin = restrictedOrigin,
 			.restrictedContentSecurityPolicy
 				= restrictedContentSecurityPolicy,
+			.proxySettings = proxyEnabled
+				? std::optional<ProxySettings>(ProxySettings{
+					.type = ProxyType::SOCKS5,
+					.host = proxyHost,
+					.port = proxyPort,
+					.username = proxyUsername,
+					.password = proxyPassword,
+				})
+				: std::nullopt,
 		})) {
 			return false;
 		}
@@ -3270,6 +3350,10 @@ bool HiddenSupported() {
 }
 
 std::unique_ptr<Interface> CreateInstance(Config config) {
+	if (config.proxySettings
+		&& config.proxySettings->type != ProxyType::SOCKS5) {
+		return nullptr;
+	}
 	auto result = std::make_unique<Instance>(true, config.mode);
 	if (!result->create(std::move(config))) {
 		return nullptr;
