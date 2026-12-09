@@ -172,6 +172,7 @@ bool Window::createWebView(QWidget *parent, const WindowConfig &config) {
 		.asyncDialogHandler = asyncDialogHandler(),
 		.permissionHandler = permissionHandler(),
 		.dataRequestHandler = dataRequestHandler(),
+		.refusedVulnerableHandler = config.refusedVulnerableHandler,
 		.dataProtocolOverride = config.dataProtocolOverride.toStdString(),
 		.dataRequestRedirectHost = config.dataRequestRedirectHost.toStdString(),
 		.userDataPath = userDataPath.toStdString(),

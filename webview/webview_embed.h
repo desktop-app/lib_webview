@@ -45,6 +45,7 @@ struct WindowConfig {
 	QString dataRequestRedirectHost;
 	bool safe = false;
 	bool allowThirdPartyCookies = false;
+	Fn<void()> refusedVulnerableHandler;
 	WindowMode mode = WindowMode::Embedded;
 	WindowStyle windowStyle = WindowStyle::Default;
 	QMargins windowMargins;

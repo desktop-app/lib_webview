@@ -52,6 +52,9 @@
 		<method name='Reload'/>
 		<method name='Resolve'>
 			<arg type='i' name='result' direction='out'/>
+			<arg type='i' name='major' direction='out'/>
+			<arg type='i' name='minor' direction='out'/>
+			<arg type='i' name='micro' direction='out'/>
 		</method>
 		<method name='Navigate'>
 			<arg type='s' name='url' direction='in'/>

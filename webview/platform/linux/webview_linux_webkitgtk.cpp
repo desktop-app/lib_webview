@@ -36,6 +36,7 @@
 #include <QtWidgets/QWidget>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -75,8 +76,10 @@ constexpr auto kExternalMessageType = "tdesktop_external_bot_webapp";
 constexpr auto kExternalShellSource = "shell";
 constexpr auto kMaxPopupAnchorDimension = 32768;
 constexpr auto kMaxWaylandPopupAnchorHandleBytes = 4096;
+constexpr auto kMinSecureVersion = std::array{ 2, 54, 3 };
 
 std::string SocketPath;
+bool ResolvedVulnerable = false;
 
 [[nodiscard]] std::string GenerateSecret() {
 	auto bytes = QByteArray();
@@ -608,6 +611,7 @@ private:
 	Gio::Subprocess _serviceProcess;
 
 	Platform _platform = Platform::Any;
+	bool _vulnerable = false;
 	bool _gpu = false;
 	::base::unique_qptr<QWidget> _widget;
 	::base::unique_qptr<QObject> _x11FocusReturnFilter;
@@ -721,6 +725,10 @@ bool Instance::create(Config config) {
 					: resolveResult == ResolveResult::IPCFailure
 					? "Inter-process communication failure"
 					: "Unknown error"));
+			return false;
+		} else if (config.refusedVulnerableHandler && _vulnerable) {
+			LOG(("WebView Error: Refused vulnerable WebKitGTK."));
+			config.refusedVulnerableHandler();
 			return false;
 		}
 
@@ -2119,6 +2127,15 @@ ResolveResult Instance::resolve() {
 			const auto reply = _helper.call_resolve_finish(res);
 			if (reply) {
 				result = ResolveResult(std::get<1>(*reply));
+				if (*result == ResolveResult::Success) {
+					const auto version = std::array{
+						std::get<2>(*reply),
+						std::get<3>(*reply),
+						std::get<4>(*reply),
+					};
+					_vulnerable = (version < kMinSecureVersion);
+					ResolvedVulnerable = _vulnerable;
+				}
 			}
 			loop.quit();
 		});
@@ -3052,7 +3069,14 @@ void Instance::registerHelperMethodHandlers() {
 	_helper.signal_handle_resolve().connect([=](
 			Helper,
 			Gio::DBusMethodInvocation invocation) {
-		_helper.complete_resolve(invocation, int(resolve()));
+		const auto result = resolve();
+		const auto success = (result == ResolveResult::Success);
+		_helper.complete_resolve(
+			invocation,
+			int(result),
+			success ? int(webkit_get_major_version()) : 0,
+			success ? int(webkit_get_minor_version()) : 0,
+			success ? int(webkit_get_micro_version()) : 0);
 		return true;
 	});
 
@@ -3264,6 +3288,10 @@ Available Availability() {
 bool HiddenSupported() {
 	Instance instance(true, WindowMode::Hidden);
 	return instance.resolve() == ResolveResult::Success;
+}
+
+bool KnownVulnerable() {
+	return ResolvedVulnerable;
 }
 
 std::unique_ptr<Interface> CreateInstance(Config config) {

@@ -1498,6 +1498,10 @@ bool HiddenSupported() {
 	return true;
 }
 
+bool KnownVulnerable() {
+	return false;
+}
+
 bool SupportsEmbedAfterCreate() {
 	return true;
 }

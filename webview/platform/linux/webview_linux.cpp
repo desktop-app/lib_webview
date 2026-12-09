@@ -19,6 +19,10 @@ bool HiddenSupported() {
 	return WebKitGTK::HiddenSupported();
 }
 
+bool KnownVulnerable() {
+	return WebKitGTK::KnownVulnerable();
+}
+
 bool SupportsEmbedAfterCreate() {
 	return true;
 }

@@ -12,6 +12,7 @@ namespace Webview::WebKitGTK {
 
 [[nodiscard]] Available Availability();
 [[nodiscard]] bool HiddenSupported();
+[[nodiscard]] bool KnownVulnerable();
 [[nodiscard]] std::unique_ptr<Interface> CreateInstance(Config config);
 
 int Exec();

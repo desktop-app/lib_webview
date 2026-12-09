@@ -53,6 +53,10 @@ bool HiddenSupported() {
 	return !SystemTooOld() && EdgeChromium::Supported();
 }
 
+bool KnownVulnerable() {
+	return false;
+}
+
 bool SupportsEmbedAfterCreate() {
 	return !SystemTooOld()
 		&& !EdgeChromium::Supported()

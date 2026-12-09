@@ -481,6 +481,10 @@ inline void (*gtk_uri_launcher_launch)(
 	gpointer user_data);
 
 inline char *(*jsc_value_to_string)(JSCValue *value);
+
+inline guint (*webkit_get_major_version)(void);
+inline guint (*webkit_get_minor_version)(void);
+inline guint (*webkit_get_micro_version)(void);
 inline JSCValue *(*webkit_javascript_result_get_js_value)(
 	WebKitJavascriptResult *js_result);
 
