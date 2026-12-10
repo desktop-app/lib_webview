@@ -66,6 +66,19 @@ using SurfaceStates = base::flat_map<
 	QWaylandSurface*,
 	std::unique_ptr<SurfaceState>>;
 
+// Qt maps buffer damage ignoring wp_viewport (QTBUG-85461)
+struct SurfaceDamage {
+	QRegion surface;
+	QRegion buffer;
+};
+
+using SurfaceDamages = base::flat_map<QWaylandSurface*, SurfaceDamage>;
+
+struct SurfaceTexture {
+	Ui::GL::Textures<1> texture;
+	QSize size;
+};
+
 [[nodiscard]] const SurfaceState *FindState(
 		const SurfaceStates *states,
 		not_null<QWaylandSurface*> surface) {
@@ -196,56 +209,84 @@ template <typename Value, typename Signal>
 void Upload(
 		QOpenGLFunctions &f,
 		const Ui::GL::Textures<1> &texture,
-		QImage image) {
-	image = NormalizeAlpha(std::move(image));
-	if (image.bytesPerLine() % 4) {
-		image = image.copy();
-	}
+		const QImage &image,
+		QRect rect,
+		bool allocate) {
+	const auto direct = !(image.bytesPerLine() % 4)
+		&& (image.format() == QImage::Format_ARGB32_Premultiplied);
+	const auto part = direct
+		? QImage()
+		: NormalizeAlpha(ImagePart(image, rect));
+	const auto &source = direct ? image : part;
+	const auto origin = direct ? rect.topLeft() : QPoint();
 	texture.bind(f, 0);
-	f.glPixelStorei(GL_UNPACK_ROW_LENGTH, image.bytesPerLine() / 4);
-	f.glTexImage2D(
+	if (allocate) {
+		f.glTexImage2D(
+			GL_TEXTURE_2D,
+			0,
+			GL_RGBA,
+			image.width(),
+			image.height(),
+			0,
+			GL_RGBA,
+			GL_UNSIGNED_BYTE,
+			nullptr);
+	}
+	f.glPixelStorei(GL_UNPACK_ROW_LENGTH, source.bytesPerLine() / 4);
+	f.glTexSubImage2D(
 		GL_TEXTURE_2D,
 		0,
-		GL_RGBA,
-		image.width(),
-		image.height(),
-		0,
+		rect.x(),
+		rect.y(),
+		rect.width(),
+		rect.height(),
 		GL_RGBA,
 		GL_UNSIGNED_BYTE,
-		image.constBits());
+		source.constScanLine(origin.y()) + origin.x() * 4);
 	f.glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
 }
 
 class SurfaceNode final {
 public:
+	using Repaint = Fn<void(not_null<SurfaceNode*>, const QRegion&)>;
+
 	SurfaceNode(
 		not_null<QWaylandSurface*> surface,
 		QWaylandOutput *output,
 		Fn<void()> update,
+		Repaint repaint,
 		Fn<void(not_null<SurfaceNode*>)> destroyed,
 		const SurfaceStates *states,
+		SurfaceDamages *damages,
 		SurfaceNode *parent = nullptr);
 	~SurfaceNode();
 
 	[[nodiscard]] QWaylandSurface *surface() const;
 	[[nodiscard]] not_null<QWaylandView*> view();
+	[[nodiscard]] QRect takeDamage();
 
 	void enumerate(
 		const Fn<void(not_null<SurfaceNode*>, QPoint)> &callback,
 		QPoint origin);
 
 private:
+	void applyDamage();
 	void updateOutput();
 	void addChild(not_null<QWaylandSurface*> surface);
 	void removeChild(not_null<QWaylandSurface*> surface);
 
 	const QPointer<QWaylandSurface> _surface;
 	const Fn<void()> _update;
+	const Repaint _repaint;
 	const Fn<void(not_null<SurfaceNode*>)> _destroyed;
 	const SurfaceStates *_states = nullptr;
+	SurfaceDamages * const _damages = nullptr;
 	SurfaceNode * const _parent = nullptr;
 	const QPointer<QWaylandOutput> _output;
 	QWaylandView _view;
+	QRect _damage;
+	QSize _size;
+	QRectF _source;
 	base::flat_map<QWaylandSurface*, std::unique_ptr<SurfaceNode>> _children;
 	rpl::lifetime _lifetime;
 
@@ -255,13 +296,17 @@ SurfaceNode::SurfaceNode(
 		not_null<QWaylandSurface*> surface,
 		QWaylandOutput *output,
 		Fn<void()> update,
+		Repaint repaint,
 		Fn<void(not_null<SurfaceNode*>)> destroyed,
 		const SurfaceStates *states,
+		SurfaceDamages *damages,
 		SurfaceNode *parent)
 : _surface(surface.get())
 , _update(std::move(update))
+, _repaint(std::move(repaint))
 , _destroyed(std::move(destroyed))
 , _states(states)
+, _damages(damages)
 , _parent(parent)
 , _output(output) {
 	_view.setSurface(surface);
@@ -272,13 +317,14 @@ SurfaceNode::SurfaceNode(
 		&QWaylandSurface::hasContentChanged
 	) | rpl::on_next([=] {
 		updateOutput();
+		_update();
 	}, _lifetime);
 
 	base::qt_signal_producer(
 		surface.get(),
 		&QWaylandSurface::redraw
 	) | rpl::on_next([=] {
-		_update();
+		applyDamage();
 	}, _lifetime);
 
 	base::qt_signal_producer(
@@ -307,6 +353,49 @@ QWaylandSurface *SurfaceNode::surface() const {
 
 not_null<QWaylandView*> SurfaceNode::view() {
 	return &_view;
+}
+
+QRect SurfaceNode::takeDamage() {
+	return base::take(_damage);
+}
+
+void SurfaceNode::applyDamage() {
+	const auto surface = _surface.data();
+	const auto damage = _damages->take(surface).value_or(SurfaceDamage());
+	const auto size = surface->destinationSize();
+	const auto source = SourceRect(surface);
+	const auto bounds = QRect(QPoint(), size);
+	const auto buffer = QRect(QPoint(), surface->bufferSize());
+	auto dirty = QRegion();
+	if (!bounds.isEmpty() && !source.isEmpty()) {
+		const auto ratioX = source.width() / size.width();
+		const auto ratioY = source.height() / size.height();
+		for (const auto &rect : damage.surface & bounds) {
+			dirty += rect;
+			_damage |= QRectF(
+				source.x() + rect.x() * ratioX,
+				source.y() + rect.y() * ratioY,
+				rect.width() * ratioX,
+				rect.height() * ratioY
+			).toAlignedRect() & buffer;
+		}
+		for (const auto &rect : damage.buffer & buffer) {
+			_damage |= rect;
+			dirty += QRectF(
+				(rect.x() - source.x()) / ratioX,
+				(rect.y() - source.y()) / ratioY,
+				rect.width() / ratioX,
+				rect.height() / ratioY
+			).toAlignedRect() & bounds;
+		}
+	}
+	if (_size != size || _source != source) {
+		_size = size;
+		_source = source;
+		_update();
+	} else {
+		_repaint(this, dirty);
+	}
 }
 
 void SurfaceNode::enumerate(
@@ -358,8 +447,10 @@ void SurfaceNode::addChild(not_null<QWaylandSurface*> surface) {
 		surface,
 		_output.data(),
 		_update,
+		_repaint,
 		_destroyed,
 		_states,
+		_damages,
 		this);
 	const auto child = owned.get();
 	_children.emplace(surface.get(), std::move(owned));
@@ -463,6 +554,7 @@ private:
 	[[nodiscard]] QWaylandView *viewAt(QPointF position) const;
 	[[nodiscard]] Display *pointerTarget(QPointF global);
 	void update();
+	void update(not_null<SurfaceNode*> node, const QRegion &region);
 	void destroyTexture(not_null<SurfaceNode*> node);
 	void updateScale(qreal scale);
 	void requestFrameCallbacks();
@@ -482,7 +574,7 @@ private:
 	base::unique_qptr<Output> _ownedOutput;
 	QPointer<Output> _output;
 	Ui::RpWidgetWrap *_widget = nullptr;
-	base::flat_map<SurfaceNode*, Ui::GL::Textures<1>> _textures;
+	base::flat_map<SurfaceNode*, SurfaceTexture> _textures;
 	std::unique_ptr<SurfaceNode> _root;
 	QPoint _origin;
 	QColor _background = Qt::transparent;
@@ -599,6 +691,7 @@ struct Compositor::Private {
 	base::weak_ptr<Display> display;
 	base::flat_set<quint32> pressedKeys;
 	SurfaceStates states;
+	SurfaceDamages damages;
 	base::flat_map<QWaylandXdgSurface*, std::unique_ptr<Chrome>> chromes;
 	base::flat_map<
 		std::pair<wl_client*, uint32_t>,
@@ -701,8 +794,12 @@ void Compositor::Display::setSurface(QWaylandSurface *surface) {
 			surface,
 			_output,
 			[=] { update(); },
+			[=](not_null<SurfaceNode*> node, const QRegion &region) {
+				update(node, region);
+			},
 			[=](not_null<SurfaceNode*> node) { destroyTexture(node); },
-			&_compositor->_private->states);
+			&_compositor->_private->states,
+			&_compositor->_private->damages);
 	}
 	update();
 }
@@ -747,8 +844,8 @@ void Compositor::Display::init(QOpenGLFunctions &f) {
 }
 
 void Compositor::Display::deinit(QOpenGLFunctions *f) {
-	for (auto &[node, texture] : _textures) {
-		texture.destroy(f);
+	for (auto &[node, entry] : _textures) {
+		entry.texture.destroy(f);
 	}
 	_textures.clear();
 	if (_blitter && f) {
@@ -772,7 +869,7 @@ void Compositor::Display::paint(
 	f.glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
 	auto bound = GLenum();
 	for (const auto &[node, position] : list) {
-		const auto updated = node->view()->advance();
+		node->view()->advance();
 		const auto buffer = node->view()->currentBuffer();
 		if (!buffer.hasContent()) {
 			continue;
@@ -781,17 +878,22 @@ void Compositor::Display::paint(
 		auto target = GLenum(GL_TEXTURE_2D);
 		auto swizzle = false;
 		if (buffer.isSharedMemory()) {
-			auto image = buffer.image();
+			const auto image = buffer.image();
 			if (image.isNull()) {
 				continue;
 			}
-			auto &texture = _textures[node.get()];
-			const auto upload = updated || !texture.created();
-			texture.ensureCreated(f);
-			if (upload) {
-				Upload(f, texture, std::move(image));
+			auto &entry = _textures[node.get()];
+			const auto damage = node->takeDamage() & image.rect();
+			const auto allocate = !entry.texture.created()
+				|| (entry.size != image.size());
+			entry.texture.ensureCreated(f);
+			if (allocate) {
+				entry.size = image.size();
+				Upload(f, entry.texture, image, image.rect(), true);
+			} else if (!damage.isEmpty()) {
+				Upload(f, entry.texture, image, damage, false);
 			}
-			id = texture.id(0);
+			id = entry.texture.id(0);
 			swizzle = true;
 		} else if (const auto texture = buffer.toOpenGLTexture()) {
 			id = texture->textureId();
@@ -994,6 +1096,37 @@ void Compositor::Display::update() {
 	}
 }
 
+void Compositor::Display::update(
+		not_null<SurfaceNode*> node,
+		const QRegion &region) {
+	if (region.isEmpty()) {
+		requestFrameCallbacks();
+		syncPointer();
+		return;
+	}
+	const auto list = targets();
+	const auto i = ranges::find(list, node, &Target::node);
+	if (_held || !_widget || i == end(list)) {
+		update();
+		return;
+	}
+	const auto factor = scale();
+	auto dirty = QRegion();
+	for (const auto &rect : region) {
+		dirty += QRectF(
+			QPointF(rect.topLeft() + i->position) * factor,
+			QSizeF(rect.size()) * factor
+		).toAlignedRect();
+	}
+	const auto widget = _widget->rpWidget();
+	if (!dirty.intersects(widget->rect())) {
+		requestFrameCallbacks();
+		syncPointer();
+		return;
+	}
+	widget->update(dirty);
+}
+
 void Compositor::Display::destroyTexture(not_null<SurfaceNode*> node) {
 	const auto i = _textures.find(node.get());
 	if (i == end(_textures)) {
@@ -1002,7 +1135,7 @@ void Compositor::Display::destroyTexture(not_null<SurfaceNode*> node) {
 	const auto widget = static_cast<QOpenGLWidget*>(_widget->rpWidget());
 	widget->makeCurrent();
 	const auto context = widget->context();
-	i->second.destroy(
+	i->second.texture.destroy(
 		(widget->isValid() && QOpenGLContext::currentContext() == context)
 			? context->functions()
 			: nullptr);
@@ -1714,6 +1847,16 @@ void Compositor::Private::request(
 		if (display) {
 			display->widget()->rpWidget()->setWindowFlags(Qt::Popup);
 		}
+	} else if (type == "wl_surface"
+			&& (name == "damage" || name == "damage_buffer")) {
+		if (const auto surface = QWaylandSurface::fromResource(resource)) {
+			auto &damage = damages[surface];
+			auto &region = (name == "damage")
+				? damage.surface
+				: damage.buffer;
+			const auto args = message->arguments;
+			region += QRect(args[0].i, args[1].i, args[2].i, args[3].i);
+		}
 	}
 }
 
@@ -1807,7 +1950,10 @@ void Compositor::Private::trackSurface(not_null<QWaylandSurface*> surface) {
 		surface.get(),
 		&QWaylandSurface::surfaceDestroyed,
 		&shell,
-		[=] { states.remove(surface.get()); });
+		[=] {
+			states.remove(surface.get());
+			damages.remove(surface.get());
+		});
 }
 
 void Compositor::Private::toplevelCreated(
