@@ -35,6 +35,8 @@
 #include <QtGui/QtEvents>
 #include <QtWidgets/QWidget>
 
+#include <range/v3/all.hpp>
+
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -288,8 +290,7 @@ struct ShellControlMessage {
 	auto result = std::vector<QRectF>();
 	for (const auto &entry : value.toArray()) {
 		const auto values = entry.toArray();
-		if (values.size() != 4
-				|| !std::all_of(values.begin(), values.end(), isNumber)) {
+		if (values.size() != 4 || !ranges::all_of(values, isNumber)) {
 			return std::nullopt;
 		}
 		result.emplace_back(
@@ -1437,8 +1438,7 @@ bool Instance::shellMoveArea(QPointF point) const {
 	}
 	const auto css = point / PageScale(_window);
 	const auto inside = [&](const std::vector<QRectF> &regions) {
-		return std::any_of(regions.begin(), regions.end(), [&](
-				const QRectF &region) {
+		return ranges::any_of(regions, [&](const QRectF &region) {
 			return region.contains(css);
 		});
 	};
