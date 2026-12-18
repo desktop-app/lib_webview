@@ -81,6 +81,7 @@ public:
 	void setMessageHandler(Fn<void(std::string)> handler);
 	void setMessageHandler(Fn<void(const QJsonDocument&)> handler);
 	void setNavigationPolicyHandler(Fn<bool(QString,bool)> handler);
+	void setExternalSchemeHandler(Fn<void(QString)> handler);
 	void setNavigationStartHandler(Fn<void()> handler);
 	void setNavigationDoneHandler(Fn<void(bool)> handler);
 	void setExternalWindowCloseHandler(Fn<void()> handler);
@@ -125,6 +126,7 @@ private:
 	std::unique_ptr<Interface> _webview;
 	Fn<void(Message)> _messageHandler;
 	Fn<bool(std::string,bool)> _navigationPolicyHandler;
+	Fn<void(QString)> _externalSchemeHandler;
 	Fn<void()> _navigationStartHandler;
 	Fn<void(bool)> _navigationDoneHandler;
 	Fn<void()> _externalWindowCloseHandler;

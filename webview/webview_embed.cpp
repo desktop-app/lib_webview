@@ -409,6 +409,10 @@ void Window::setNavigationPolicyHandler(Fn<bool(QString,bool)> handler) {
 	};
 }
 
+void Window::setExternalSchemeHandler(Fn<void(QString)> handler) {
+	_externalSchemeHandler = std::move(handler);
+}
+
 void Window::setNavigationStartHandler(Fn<void()> handler) {
 	_navigationStartHandler = std::move(handler);
 }
@@ -443,11 +447,16 @@ void Window::setDataRequestHandler(Fn<DataResult(DataRequest)> handler) {
 
 Fn<bool(std::string,bool)> Window::navigationPolicyHandler() const {
 	return [=](std::string message, bool newWindow) {
-		const auto lower = QString::fromStdString(message).toLower();
-		if (!lower.startsWith(u"http://"_q)
-			&& !lower.startsWith(u"https://"_q)
-			&& !lower.startsWith(u"tonsite://"_q)
-			&& !lower.startsWith(u"ton://"_q)) {
+		const auto uri = QString::fromStdString(message);
+		if (!uri.startsWith(u"http://"_q, Qt::CaseInsensitive)
+			&& !uri.startsWith(u"https://"_q, Qt::CaseInsensitive)
+			&& !uri.startsWith(u"tonsite://"_q, Qt::CaseInsensitive)
+			&& !uri.startsWith(u"ton://"_q, Qt::CaseInsensitive)) {
+			if (_externalSchemeHandler) {
+				base::Integration::Instance().enterFromEventLoop([&] {
+					_externalSchemeHandler(uri);
+				});
+			}
 			return false;
 		}
 		auto result = true;
