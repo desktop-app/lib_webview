@@ -11,6 +11,7 @@
 #include "base/algorithm.h"
 #include "base/debug_log.h"
 #include "base/flat_set.h"
+#include "base/integration.h"
 #include "base/unique_qptr.h"
 #include "base/weak_ptr.h"
 #include "base/flat_map.h"
@@ -22,6 +23,7 @@
 #include <QtCore/QUrl>
 #include <QtGui/QDesktopServices>
 #include <QtGui/QWindow>
+#include <QtWidgets/QApplication>
 #include <QtWidgets/QWidget>
 
 #import <Foundation/Foundation.h>
@@ -870,6 +872,32 @@ private:
 	return result;
 }
 
+[[nodiscard]] bool ClosePopupsByPress(NSEvent *event, NSView *webview) {
+	// Qt never sees a press on the web view of an already key window.
+	if (event.type != NSEventTypeLeftMouseDown
+		|| (event.modifierFlags & NSEventModifierFlagControl)
+		|| ![event.window isKeyWindow]
+		|| !QApplication::activePopupWidget()) {
+		return false;
+	}
+	NSView *content = event.window.contentView;
+	const auto point = [content.superview
+		convertPoint:event.locationInWindow
+		fromView:nil];
+	NSView *hit = [content hitTest:point];
+	if (![hit isDescendantOf:webview]) {
+		return false;
+	}
+	base::Integration::Instance().enterFromEventLoop([] {
+		while (const auto widget = QApplication::activePopupWidget()) {
+			if (!widget->close()) {
+				break;
+			}
+		}
+	});
+	return true;
+}
+
 Instance::Instance(Config config) {
 	const auto weak = base::make_weak(this);
 	const auto handleDataRequest = [=](id<WKURLSchemeTask> task, bool started) {
@@ -1458,6 +1486,9 @@ void Instance::setInteractionHandler(Fn<void()> handler) {
 			NSView *webview = that->_webview;
 			if (webview && event.window && event.window == [webview window]) {
 				that->_interactionHandler();
+				if (weak && ClosePopupsByPress(event, webview)) {
+					return nil;
+				}
 			}
 		}
 		return event;
