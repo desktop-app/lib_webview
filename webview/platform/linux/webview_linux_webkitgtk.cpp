@@ -2050,11 +2050,7 @@ void Instance::dataRequest(
 		? std::min(requestedLimit, (length - useOffset))
 		: (length - useOffset);
 
-#if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
 	bytes.slice(useOffset, useLength);
-#else // Qt >= 6.8.0
-	bytes = std::move(bytes.mid(useOffset, useLength));
-#endif // Qt < 6.8.0
 
 	const auto total = resolved.totalSize ? resolved.totalSize : length;
 	const auto partial = (requestedOffset > 0) || (requestedLimit > 0);

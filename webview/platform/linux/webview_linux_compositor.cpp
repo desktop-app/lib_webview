@@ -67,7 +67,6 @@ public:
 		setScaleFactor(this->window()->devicePixelRatio());
 		setSizeFollowsWindow(true);
 		this->window()->setProperty("output", QVariant::fromValue(this));
-#if QT_VERSION >= QT_VERSION_CHECK(6, 6, 0)
 		base::install_event_filter(this, this->window(), [=](
 				not_null<QEvent*> e) {
 			if (e->type() == QEvent::DevicePixelRatioChange) {
@@ -75,7 +74,6 @@ public:
 			}
 			return base::EventFilterResult::Continue;
 		});
-#endif // Qt >= 6.6.0
 		rpl::single(rpl::empty) | rpl::then(
 			rpl::merge(
 				base::qt_signal_producer(
